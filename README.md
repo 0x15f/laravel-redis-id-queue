@@ -24,7 +24,7 @@ Horizon keeps its own copy so you can still inspect the job after it leaves the 
 
 ## Is it worth switching?
 
-If you send product snapshots, webhook batches or import rows across availability zones, start by measuring those queues. If your jobs only carry a model ID, the extra Redis keys and per-job bookkeeping can cost more memory than they save. Encrypted Laravel commands skip compression.
+If you send product snapshots, webhook batches or import rows across availability zones, start by measuring those queues. If your jobs only carry a model ID, the extra Redis keys and per-job bookkeeping can cost more memory than they save. For encrypted jobs, [compress selected fields before Laravel encrypts the command](docs/Encryption.md).
 
 The [v0.1.0 benchmark](BENCHMARK.md) used **64 KiB of synthetic product data per job**, Horizon enabled and no monitored tags.
 
