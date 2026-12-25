@@ -227,7 +227,7 @@ if ($crash) {
 // This test may repeat size() because its only effect is reading counters.
 try {
     $queue->size();
-} catch (RedisClusterException|\Predis\Connection\ConnectionException $error) {
+} catch (RedisClusterException|\Predis\Connection\ConnectionException|\Predis\Connection\Resource\Exception\StreamInitException|\Predis\TimeoutException $error) {
     check($transport !== $queue->getConnection(), 'Stale queue connection was not purged');
 }
 $transport = $queue->getConnection();
@@ -279,6 +279,29 @@ try {
 } catch (RedisClusterException|\Predis\Response\ServerException $error) {
     check($executions === 1 && $transport !== $queue->getConnection(), 'Unsafe replay or stale connection');
     check((int) $queue->getConnection()->get($base.':write-probe') === 1, 'Unexpected write count');
+}
+if ($client === 'predis' && $crash) {
+    // Force Predis 3.8's random first slot lookup to hit the dead seed.
+    // A stream initialization failure carries no getConnection() method.
+    for ($seed = 0; $seed < 1000; $seed++) {
+        mt_srand($seed);
+        if ($seeds[array_rand($seeds)]['port'] === $old) {
+            break;
+        }
+    }
+    check($seed < 1000, 'Cannot select dead seed');
+    $reads = 0;
+    $value = ClusterRecovery::run($queue->getConnection(), static function () use (&$reads, $seed, $queue, $base) {
+        if (++$reads === 1) {
+            mt_srand($seed);
+            throw new \Predis\Connection\Resource\Exception\StreamInitException('Unavailable seed');
+        }
+
+        return $queue->getConnection()->get($base.':write-probe');
+    }, true);
+    check($reads === 2 && (int) $value === 1, 'Read did not recover after stream failure');
+    $pool = $queue->getConnection()->client()->getConnection();
+    check((new ReflectionProperty($pool, 'retryLimit'))->getValue($pool) === 0, 'Predis write retries left enabled');
 }
 $mode = $crash ? 'primary outage' : 'planned promotion';
 echo "Redis Cluster ($client) $mode, $old to $replica on slot $slot. Delivery, leases, mirror and receipt checks passed.\n";

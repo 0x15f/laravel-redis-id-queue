@@ -9,7 +9,9 @@ use Illuminate\Container\Container;
 use Illuminate\Redis\Connections\Connection;
 use Illuminate\Redis\RedisManager;
 use Predis\Connection\ConnectionException;
+use Predis\Connection\Resource\Exception\StreamInitException;
 use Predis\Response\ServerException;
+use Predis\TimeoutException;
 use RedisClusterException;
 
 final class ClusterRecovery
@@ -24,7 +26,7 @@ final class ClusterRecovery
     {
         try {
             return $operation();
-        } catch (RedisClusterException|ServerException|ConnectionException $error) {
+        } catch (RedisClusterException|ServerException|ConnectionException|StreamInitException|TimeoutException $error) {
             if (! Framework::isCluster($connection) || ($error instanceof ServerException
                 && ! preg_match('/^(MOVED|ASK|TRYAGAIN|CLUSTERDOWN|READONLY)\b/', $error->getMessage()))) {
                 throw $error;
@@ -47,22 +49,18 @@ final class ClusterRecovery
                 // retry limits. Restore the dedicated queue transport policy.
                 $fresh = $manager->connection($name);
                 ServiceProvider::validateTransport($fresh, $name === 'horizon');
-                // Refresh slots before another command can use this pool. Only
-                // CLUSTER SLOTS is retried. The new pool initially contains
-                // just configured seeds. Drop each failed seed for this probe.
+                // A refused seed can throw StreamInitException without a node
+                // reference. Let Predis remove failed seeds for CLUSTER SLOTS
+                // only. Cap its exponential backoff even for large clusters.
                 $pool = $fresh->client()->getConnection();
-                $remaining = count($pool);
-                while ($remaining-- > 0) {
-                    try {
-                        $pool->askSlotMap();
-                        break;
-                    } catch (ConnectionException $unreachable) {
-                        $pool->remove($unreachable->getConnection());
-                        if ($remaining === 0 || count($pool) === 0) {
-                            $manager->purge($name);
-                            throw $error;
-                        }
-                    }
+                $pool->setRetryLimit(max(0, min(5, count($pool) - 1)));
+                try {
+                    $pool->askSlotMap();
+                } catch (ConnectionException|StreamInitException|TimeoutException $unreachable) {
+                    $manager->purge($name);
+                    throw $error;
+                } finally {
+                    $pool->setRetryLimit(0);
                 }
             }
             if (! $readOnly) {
