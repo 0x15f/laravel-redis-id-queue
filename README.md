@@ -1,94 +1,128 @@
 # Laravel Redis ID Queue
 
-[![CI](https://github.com/0x15f/laravel-redis-id-queue/actions/workflows/ci.yml/badge.svg)](https://github.com/0x15f/laravel-redis-id-queue/actions/workflows/ci.yml)
-[![Packagist](https://img.shields.io/packagist/v/0x15f/laravel-redis-id-queue)](https://packagist.org/packages/0x15f/laravel-redis-id-queue)
-[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE.md)
+[![Tests](https://github.com/0x15f/laravel-redis-id-queue/actions/workflows/ci.yml/badge.svg)](https://github.com/0x15f/laravel-redis-id-queue/actions/workflows/ci.yml)
+[![Latest version](https://img.shields.io/packagist/v/0x15f/laravel-redis-id-queue)](https://packagist.org/packages/0x15f/laravel-redis-id-queue)
+[![License](https://img.shields.io/packagist/l/0x15f/laravel-redis-id-queue)](LICENSE.md)
 
-A Redis queue driver for Laravel that moves IDs through lists and sorted sets. A worker receives the binary body once and acknowledges it with a short ID and a lease token. Optional compact Horizon storage keeps completed jobs inspectable without rewriting the serialized command on each state change.
+Reduce Redis traffic for Laravel queues that carry large jobs. The driver stores each job body in a Redis hash, moves its ID through the queue, and optionally compresses the body with Zstd or LZ4. You can keep using Horizon to inspect, monitor and retry jobs.
 
-**Experimental.** Tested with Laravel Framework 13.48.0, Horizon 5.52.0, PHP 8.4.29, PhpRedis 6.3.0, Predis 3.8.2 and standalone Redis 8.12.2. No framework patch is required. Start on an isolated queue and verify your workload before production use.
+**Experimental · Laravel ^13.48 · PHP ^8.3 · Standalone Redis**
 
-## Benchmark
+## Why IDs?
 
-In the 64 KiB synthetic catalog test, the Zstd driver transferred **93.4% fewer Redis protocol bytes** than stock Horizon. The comparison includes enqueue, processing, dashboard writes and one dashboard read per job, with no monitored tags. Mixed data saved 74.6% and pseudorandom Base64 saved 57.5% in the size matrix. These are loopback results. PHP CPU on dashboard reads rose as workers saved bandwidth.
+For a job that succeeds on its first attempt, Laravel’s Redis driver transfers the full payload four times. Horizon adds its own traffic.
 
-[Read the benchmark](BENCHMARK.md) · [Download the offline calculator](https://raw.githubusercontent.com/0x15f/laravel-redis-id-queue/main/results/explore.html) · [Reproduce the measurements](TESTING.md)
+| Operation | Laravel Redis | Redis ID Queue |
+| --- | --- | --- |
+| Dispatch | Send the JSON payload | Send the binary payload and ID |
+| Reserve | Receive the original payload and a copy with the attempt count incremented | Receive one payload, its ID and the attempt count |
+| Acknowledge | Send the reserved payload back to remove it | Send the ID and lease token |
+
+Horizon keeps its own copy so you can still inspect the job after it leaves the queue. With [compact storage](#compact-horizon-storage), Horizon saves the encoded body once and updates the status and attempts separately. Laravel events and Horizon’s API still expose JSON.
+
+## Is it worth switching?
+
+If you send product snapshots, webhook batches or import rows across availability zones, start by measuring those queues. If your jobs only carry a model ID, the extra Redis keys and per-job bookkeeping can cost more memory than they save. Encrypted Laravel commands skip compression.
+
+Here’s what happened with **64 KiB of synthetic product data per job**, Horizon enabled and no monitored tags.
+
+| Driver | Redis traffic/job | Saved | Jobs/s | Retained Redis memory/job |
+| --- | ---: | ---: | ---: | ---: |
+| Laravel + Horizon | 527.9 KiB | — | 389 | 80.8 KiB |
+| IDs, no compression | 261.8 KiB | 50.4% | 654 | 80.4 KiB |
+| IDs, Zstd level 3 | **34.6 KiB** | **93.4%** | 841 | **8.9 KiB** |
+| IDs, LZ4 | 59.3 KiB | 88.8% | **998** | 16.7 KiB |
+
+Zstd saved the most bandwidth. LZ4 processed the most jobs per second. With Zstd, PHP CPU time for dispatch and processing fell from 1,629 to 911 µs/job, but reading a job in Horizon took more PHP CPU time, up from 143 to 243 µs.
+
+These are medians of five 240-job runs on loopback. Traffic includes dispatch, processing, compact dashboard writes for the ID drivers and one full dashboard read per job. Throughput excludes that read. At the same size, Zstd saved **74.6%** on mixed data and **57.5%** on pseudorandom Base64. Redis byte counts exclude TLS, replication and network headers.
+
+[Full benchmark by size and tag count](BENCHMARK.md) · [Offline bandwidth calculator](https://raw.githubusercontent.com/0x15f/laravel-redis-id-queue/main/results/explore.html) · [Run the tests and benchmarks](TESTING.md)
 
 ## Installation
 
 ```sh
-composer require 0x15f/laravel-redis-id-queue:^0.1
+composer require "0x15f/laravel-redis-id-queue:^0.1"
 ```
 
-Laravel discovers the provider. Use a dedicated Redis connection named `queue_raw` in `config/database.php`. Its transport must have automatic compression and serialization disabled. Cache connections can keep their own compression. Use a raw connection for Horizon’s `use` setting as well when enabling compact dashboard storage.
+Laravel discovers both queue drivers automatically. Use `horizon-id` with Horizon or `redis-id` with a standard Laravel worker. The Horizon integration was tested against **5.52.0**. Check compatibility before upgrading Horizon, especially if you replace any of its repositories or listeners.
+
+| `codec` | Required on producers and readers |
+| --- | --- |
+| `zstd` (default) | PhpRedis built with Zstd and the `_compress` and `_uncompress` methods, even if you connect through Predis |
+| `lz4` | ext-lz4 with `lz4_compress_raw` and `lz4_uncompress_raw` |
+| `none` | No compression extension. The driver still uses its binary format. |
+
+The driver tries compression at 1,024 bytes by default and keeps the result only if it saves at least 5% including the header. The serialized job must fit in 32 MiB before compression.
+
+## Configure a queue
+
+Add a Redis connection under `redis` in `config/database.php`. This PhpRedis example overrides global serializer and compression options for the queue only. Your cache can keep its existing settings.
 
 ```php
-// config/queue.php inside connections
-'catalog_ids' => [
-    'driver' => 'horizon-id', // 'redis-id' for plain Laravel
+'queue_raw' => [
+    'host' => env('REDIS_HOST', '127.0.0.1'),
+    'username' => env('REDIS_USERNAME'),
+    'password' => env('REDIS_PASSWORD'),
+    'port' => env('REDIS_PORT', 6379),
+    'database' => env('REDIS_DB', 0),
+    'options' => [
+        'serializer' => \Redis::SERIALIZER_NONE,
+        'compression' => \Redis::COMPRESSION_NONE,
+    ],
+],
+```
+
+Add a new entry under `connections` in `config/queue.php`. Existing Redis jobs stay on their original queues.
+
+```php
+'catalog' => [
+    'driver' => 'horizon-id',
     'connection' => 'queue_raw',
     'queue' => 'catalog-v2',
-    'codec' => 'zstd', // 'zstd', 'lz4' or 'none'
+    'codec' => 'zstd',
     'threshold' => 1024,
     'retry_after' => 90,
-    'migration_batch_size' => 100,
-    'block_for' => null,
     'after_commit' => true,
 ],
 ```
 
-Assign a separate Horizon supervisor to connection `catalog_ids`, queue `catalog-v2`. For a plain Laravel worker, use `redis-id` and run `php artisan queue:work catalog_ids --queue=catalog-v2 --timeout=60`. Keep worker timeouts below the lease duration and choose a finite blocking interval or null.
+In `config/horizon.php`, add a supervisor under the environment where you want it to run, such as `environments.production`. Keep the worker timeout shorter than `retry_after`.
 
 ```php
-SyncCatalog::dispatch($productId)->onConnection('catalog_ids')->onQueue('catalog-v2');
+'supervisor-catalog' => [
+    'connection' => 'catalog',
+    'queue' => ['catalog-v2'],
+    'balance' => 'auto',
+    'maxProcesses' => 2,
+    'timeout' => 60,
+],
 ```
 
-## Enable compact Horizon storage
+Start Horizon with `php artisan horizon` or restart it under your process manager. Dispatch a job to the new connection using Laravel’s usual API.
 
-| ID_QUEUE_DASHBOARD | Behavior |
-|---|---|
-| `false` (default) | Stock Horizon JSON repository. Cannot read compact dashboard records. |
-| `read` | Read both binary frames and stock JSON. Write JSON dashboard records. |
-| `true` | Read both formats and write compact dashboard payloads for `horizon-id`. |
+```php
+SyncCatalog::dispatch($products)->onConnection('catalog');
+```
 
-1. Install the package and required codecs on **every** producer, worker, web, scheduler and CLI instance sharing the Horizon namespace. Start with `ID_QUEUE_DASHBOARD=read`. Refresh cached configuration and restart long-running processes.
-2. Once every reader is upgraded, enable `ID_QUEUE_DASHBOARD=true` on the canary. The queue and Horizon store independent copies of the same encoded frame with separate lifetimes. State changes update metadata and attempt counts. Horizon APIs expand the payload back to JSON. Existing JSON records stay readable.
-3. To roll back compact writes, return to `read`. Keep binary readers and codecs until all retained, monitored and failed records in that format are gone. Setting `codec` to `none` only disables new compression. Even uncompressed ID frames use the binary format.
-4. For a queue rollback, route new work to the previous connection and keep ID workers draining delayed jobs, retries and reservations. Namespaces are separate. Never dual-dispatch non-idempotent work.
+**Without Horizon**, set `driver` to `redis-id`, skip the supervisor and run `php artisan queue:work catalog --queue=catalog-v2 --timeout=60`.
 
-Enabling compact storage replaces the Horizon job repository binding, batches the two runtime counters using Horizon’s averaging logic, and skips Redis tag lookups for empty tag lists. Applications with custom Horizon bindings or consumers that read raw Redis hashes must check compatibility before enabling it.
+## Compact Horizon storage
 
-## Codecs
+By default, Horizon continues to store JSON. To compress dashboard history too, check that the Redis connection named by `use` in `config/horizon.php` has client serialization and compression disabled. You can use `'use' => 'queue_raw'` if it points to the same Redis database. Preserve your Horizon prefix to keep existing history visible.
 
-Zstd uses a disconnected PhpRedis instance configured for level 3. The extension must include Zstd and native compression helpers, even with Predis transport. LZ4 uses raw block functions from ext-lz4. Every reader needs the codecs used by current and retained frames. At the default threshold, serialized envelopes below 1 KiB skip compression. The codec keeps the compressed frame only if it saves at least 5% including the header. Encrypted Laravel object commands bypass compression.
+1. Set `ID_QUEUE_DASHBOARD=read` on **every app sharing the Horizon prefix**, including web, CLI, scheduler and worker processes. This lets them read JSON and binary records while continuing to write JSON.
+2. Refresh cached configuration and restart long-running processes. Check that an existing job still opens in Horizon.
+3. Set `ID_QUEUE_DASHBOARD=true` and repeat the refresh and restart. New `horizon-id` jobs now use compact storage. Dispatch a test job, inspect it in Horizon and verify a failed job can be retried.
 
-## Redis layout
+Both modes replace Horizon’s job repository. Tools that read Redis hashes directly must handle binary payloads. The default `false` mode cannot read them.
 
-All keys share the base `idq:{<URL-encoded queue name>}`, in addition to the application's Redis prefix. A plain set cannot preserve FIFO ordering.
+## Risks and rollback
 
-| Suffix | Redis type | Purpose |
-|---|---|---|
-| Base key | List | FIFO internal job IDs |
-| `:bodies` | Hash | Internal ID to versioned binary frame |
-| `:attempts` | Hash | Reservation count, incremented atomically |
-| `:reserved` | Sorted set | Job ID scored by lease deadline |
-| `:leases` | Hash | Fresh random token on every reservation |
-| `:delayed` | Sorted set | Job ID scored by next eligible time |
-| `:notify` | List | Wake blocking workers |
-| `:quarantine` | Hash | Unreadable bodies preserved for investigation |
+- **Duplicate execution.** A lease token stops an old worker from deleting a newer reservation. It cannot undo a side effect if a job runs twice. Make handlers idempotent.
+- **Data loss.** A single Redis hash holds many job bodies. Use a trusted standalone instance with `noeviction`, persistence and enough memory for the backlog. Redis Cluster is unsupported.
+- **Recovery.** A missing decoder delays a job by 60 seconds without consuming an attempt. A corrupt body goes to quarantine and needs manual investigation. Queue changes and Horizon updates are separate writes, so a crash can leave the dashboard out of sync.
 
-The 12-byte frame header holds magic bytes, version, codec, original length and CRC32. The payload is a serialized array of scalars, nulls and arrays, compressed directly as bytes when eligible. The decoder disables object creation in the envelope and checks length, CRC and nesting. The Laravel command remains opaque until normal job handling. The limit is 32 MiB before compression. Jobs and metadata must still satisfy Laravel's API constraints. Use a trusted, access-controlled queue. A CRC detects accidental corruption and does not authenticate data.
+To roll back, route new jobs to the old connection and leave ID workers running until ready, delayed and reserved jobs drain. Switch the dashboard back to `read`. Keep the package and decoders installed until all compact records, including failed and monitored jobs, expire or are removed. Changing the codec to `none` does not convert existing jobs.
 
-## Operating limits
-
-- Use a trusted standalone Redis instance with a no-eviction policy, adequate headroom and appropriate persistence. Redis Cluster is unsupported. A lost hash can affect many jobs. Delivery is at least once. Handlers must tolerate duplicates.
-- Lua scripts atomically update queue state. PhpRedis uses cached script digests with fallback after NOSCRIPT. Predis uses EVAL. A stale lease cannot acknowledge a newer reservation. Queue operations and Horizon updates are separate writes. Crashes may leave stale dashboard state.
-- Unreadable queue frames move to quarantine and raise an error. Clearing the queue preserves quarantine. Monitor it and plan manual recovery. A missing decoder defers the intact job by 60 seconds without consuming the attempt. A damaged dashboard record may fail the page that reads it.
-- Inspecting a whole queue loads matching bodies. Bulk dispatch submits jobs individually, so partial success is possible. Delayed job migration returns bodies for Horizon listeners. Keep batches bounded. The stock JSON migration method is unsupported.
-- Failover, sustained load, supervisor fleets and network billing require deployment-specific verification. Review Horizon internals before upgrades. See [testing](TESTING.md) for the coverage and environment.
-
-## Releases
-
-Use Conventional Commits. Release Please proposes a version and changelog on the main branch. After the release pull request merges, the workflow checks the commit, builds the tagged archive, attaches SHA-256 checksums and publishes the GitHub release.
-
-[MIT license](LICENSE.md)
+[Redis keys and recovery](OPERATIONS.md) · [Report an issue](https://github.com/0x15f/laravel-redis-id-queue/issues) · [MIT license](LICENSE.md)
