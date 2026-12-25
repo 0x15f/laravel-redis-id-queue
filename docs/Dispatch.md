@@ -1,5 +1,7 @@
 # What changed after v0.3.0
 
+This run used `f5ed756`. See the [newer comparison](Frames.md) for the IQ3-capable build.
+
 For 43,200 jobs with compact Horizon history and no tags, **median throughput rose 22.1%**. The test used Zstd level 3 and unchanged Laravel jobs on both Redis clients. The following table gives equal weight to each of the 16 cases. Each comparison divides the candidate median by that case’s reference median, then takes the median change across cases.
 
 | Metric | Change from v0.3.0 | Change from 5587050 |

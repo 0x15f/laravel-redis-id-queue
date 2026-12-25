@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 // Run via scripts/test.sh against an isolated loopback Redis.
+// Pass --packed after the Horizon root to test IQ3 writes and rolling upgrades.
 use IdQueue\Codec;
 use IdQueue\DashboardReceipts;
 use IdQueue\Job;
@@ -29,6 +30,9 @@ function check(bool $ok, string $reason): void
 }
 
 $checks = 0;
+$packed = in_array('--packed', $argv, true);
+$compressedVersion = $packed ? 3 : 2;
+$uncompressedVersion = $packed ? 3 : 1;
 check(isset($argv[1]) && is_file($argv[1].'/vendor/autoload.php'), 'Pass a Horizon checkout with Testbench');
 check(getenv('REDIS_PORT') === '16382', 'Use disposable Redis on port 16382');
 chdir($argv[1]);
@@ -114,15 +118,30 @@ $app['events']->listen([JobQueueing::class, JobQueued::class], function ($event)
     }
 });
 
+if ($packed) {
+    // The minimum saving applies to the entire envelope, including uncompressed metadata.
+    $codec = Codec::forConnection(['pack_encrypted' => true, 'compress_encrypted' => false]);
+    $small = new EncryptedImport(PRODUCT);
+    $payload = [
+        'job' => 'Illuminate\Queue\CallQueuedHandler@call',
+        'data' => ['commandName' => $small::class, 'command' => app('encrypter')->encrypt(serialize($small))],
+    ];
+    $frame = $codec->encode($payload);
+    assertFrame($frame, $small, 3);
+    check(strlen($frame) * 100 <= strlen(serialize($payload)) * 95, 'Packed frame did not meet savings threshold');
+    $payload['metadata'] = str_repeat('x', 65536);
+    assertFrame($codec->encode($payload), $small, 1);
+}
+
 $products = str_repeat(PRODUCT."\0\xff", 2048);
 $probe = new EncryptedImport($products);
 foreach (['redis-id', 'horizon-id'] as $driver) {
     $name = "secure-$driver";
     $horizon = $driver === 'horizon-id';
-    $deploy = static function (array $options = []) use ($driver, $name, $horizon): array {
+    $deploy = static function (array $options = []) use ($driver, $name, $horizon, $packed): array {
         config(["queue.connections.$name" => $options + [
             'driver' => $driver, 'queue' => $name, 'connection' => 'default', 'migration' => 'id',
-            'compress_encrypted' => true, 'codec' => 'zstd', 'mirror_bodies' => true,
+            'compress_encrypted' => true, 'pack_encrypted' => $packed, 'codec' => 'zstd', 'mirror_bodies' => true,
             'dashboard_receipts' => $horizon,
         ]]);
         $manager = clone app('queue');
@@ -152,8 +171,8 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         check(str_contains($e->getMessage(), 'retry_after'), 'Null retry_after must fail closed');
     }
 
-    // The compatibility reader must handle both generations even if new writes use no codec.
-    [, $old] = $deploy(['compress_encrypted' => false]);
+    // New readers must drain older frames without requiring a rewrite.
+    [, $old] = $deploy(['compress_encrypted' => false, 'pack_encrypted' => false]);
     $base = $old->getQueue($name);
     $old->push($probe);
     $original = $redis->hget("$base:bodies", $redis->lindex($base, 0));
@@ -162,22 +181,36 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
     $queue->pop()->fire();
     check(array_pop(CatalogImport::$processed) === $products, 'In-flight v1 payload failed');
 
+    if ($packed) {
+        [, $previous] = $deploy(['pack_encrypted' => false]);
+        $id = $previous->push($probe);
+        assertFrame($redis->hget("$base:bodies", $redis->lindex($base, 0)), $probe, 2);
+        [, $queue] = $deploy();
+        if ($horizon) {
+            assertFrame($dashboard->hget($id, 'payload'), $probe, 2);
+            assertEncrypted($jobs->getJobs([$id])->sole()->payload, $probe);
+        }
+        $queue->pop()->fire();
+        check(array_pop(CatalogImport::$processed) === $products, 'In-flight v2 payload failed');
+    }
+
     foreach (['zstd', 'lz4', 'none'] as $codec) {
         [, $queue] = $deploy(['codec' => $codec]);
         foreach ([$probe, new ListenerImport($products)] as $command) {
             $id = $queue->push($command);
             $member = $redis->lindex($base, 0);
             $body = $redis->hget("$base:bodies", $member);
-            $version = $codec === 'none' ? 1 : 2;
+            $version = $codec === 'none' ? $uncompressedVersion : $compressedVersion;
             assertFrame($body, $command, $version);
             check($body === $redis->hget("$base:mirror", $member), 'Mirror differs from primary');
-            if ($version === 2) {
+            check(Codec::compression($body) === $codec, 'Command codec changed');
+            if ($codec !== 'none') {
                 check(strlen($body) < strlen($original) / 2, 'Highly repetitive job did not shrink');
             }
             if ($horizon) {
                 assertFrame($dashboard->hget($id, 'payload'), $command, $version);
             }
-            [, $reader] = $deploy(['codec' => 'none', 'compress_encrypted' => false]);
+            [, $reader] = $deploy(['codec' => 'none', 'compress_encrypted' => false, 'pack_encrypted' => false]);
             $job = $reader->pop();
             assertEncrypted($job->getRawBody(), $command);
             $job->release(0);
@@ -194,24 +227,33 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         }
     }
 
-    // An excluded job stays encrypted but never shares a compression context with its input.
+    // Packing the encrypted representation can save space without compressing the plaintext.
+    // Explicit exclusions must keep the original frame regardless of either optimization.
     foreach ([
-        [$probe, ['exclude_encrypted' => [EncryptedImport::class]], 1],
-        [new ListenerImport($products), ['exclude_encrypted' => ['supplier:import']], 1],
-        [$probe, ['exclude_encrypted' => [ListenerImport::class]], 2],
-        [$probe, ['threshold' => 1_000_000], 1],
-        [new EncryptedImport(random_bytes(16384)), [], 1],
-    ] as [$command, $options, $version]) {
+        [$probe, ['exclude_encrypted' => [EncryptedImport::class]], 1, 'none'],
+        [new ListenerImport($products), ['exclude_encrypted' => ['supplier:import']], 1, 'none'],
+        [$probe, ['exclude_encrypted' => [ListenerImport::class]], $compressedVersion, 'zstd'],
+        [$probe, ['threshold' => 1_000_000], $uncompressedVersion, 'none'],
+        [new EncryptedImport(PRODUCT), [], $uncompressedVersion, 'none'],
+        [$probe, ['compress_encrypted' => false], $uncompressedVersion, 'none'],
+        [new EncryptedImport(random_bytes(16384)), [], $uncompressedVersion, 'none'],
+    ] as [$command, $options, $version, $expectedCodec]) {
         [, $queue] = $deploy($options);
         $id = $queue->push($command);
-        assertFrame($redis->hget("$base:bodies", $redis->lindex($base, 0)), $command, $version);
+        $frame = $redis->hget("$base:bodies", $redis->lindex($base, 0));
+        assertFrame($frame, $command, $version);
+        check(Codec::compression($frame) === $expectedCodec, 'Unexpected inner codec');
         if ($horizon) {
             assertFrame($dashboard->hget($id, 'payload'), $command, $version);
         }
         $queue->pop()->fire();
         check(array_pop(CatalogImport::$processed) === $command->products, 'Excluded or small-gain command changed');
     }
-    foreach ([['compress_encrypted' => 'false'], ['exclude_encrypted' => [EncryptedImport::class => true]]] as $bad) {
+    foreach ([
+        ['pack_encrypted' => 'false'],
+        ['compress_encrypted' => 'false'],
+        ['exclude_encrypted' => [EncryptedImport::class => true]],
+    ] as $bad) {
         try {
             $deploy($bad);
             throw new LogicException('Unsafe encryption configuration accepted');
@@ -261,7 +303,7 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
     assertEncrypted($job->getRawBody(), $probe);
     if ($horizon) {
         assertEncrypted($jobs->findFailed($id)->payload, $probe);
-        assertFrame($dashboard->hget($id, 'payload'), $probe, 2);
+        assertFrame($dashboard->hget($id, 'payload'), $probe, $compressedVersion);
     }
     $retry = new class extends RetryCommand {
         public function retry(object $row): void
@@ -277,17 +319,17 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
     } finally {
         $app->instance('queue', $originalManager);
     }
-    assertFrame($redis->hget("$base:bodies", $redis->lindex($base, 0)), $probe, 2);
+    assertFrame($redis->hget("$base:bodies", $redis->lindex($base, 0)), $probe, $compressedVersion);
     $job = $queue->pop();
     check($job->getJobId() === $id && $job->attempts() === 1, 'Laravel retry identity changed');
     $job->fire();
     check(array_pop(CatalogImport::$processed) === $products, 'Laravel retry failed');
 
     if ($horizon) {
-        // A failed v2 job can be retried after rolling back writes to standard JSON.
+        // A failed ID job can be retried after rolling back writes to standard JSON.
         $failedId = $queue->push($probe);
         $queue->pop()->fail(new RuntimeException('intentional rollback test'));
-        [$manager, $rollback] = $deploy(['migration' => 'legacy', 'compress_encrypted' => false]);
+        [$manager, $rollback] = $deploy(['migration' => 'legacy', 'compress_encrypted' => false, 'pack_encrypted' => false]);
         (new RetryFailedJob($failedId))->handle($manager, $jobs);
         assertEncrypted($redis->lindex("queues:$name", 0), $probe);
         $stock = new HorizonQueue(app('redis'), $name, 'default', 90);
@@ -300,10 +342,10 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         // An existing compact record must be readable after reverting new dashboard writes to JSON.
         [, $queue] = $deploy(['dashboard_receipts' => false]);
         $id = $queue->push($probe);
-        assertFrame($dashboard->hget($id, 'payload'), $probe, 2);
+        assertFrame($dashboard->hget($id, 'payload'), $probe, $compressedVersion);
         config(['id-queue.dashboard' => 'read']);
         try {
-            [, $reader] = $deploy(['dashboard_receipts' => false, 'compress_encrypted' => false]);
+            [, $reader] = $deploy(['dashboard_receipts' => false, 'compress_encrypted' => false, 'pack_encrypted' => false]);
             assertEncrypted($jobs->getJobs([$id])->sole()->payload, $probe);
             $reader->pop()->fire();
             check(array_pop(CatalogImport::$processed) === $products, 'Reader-only switch interrupted delivery');
@@ -320,13 +362,13 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         check($store->ack($job->member, $job->token, DashboardReceipts::header($job), time() - 1), 'Missing receipt');
         $receipt = $redis->hget("$base:receipts", $job->member);
         check(! str_contains($receipt, PRODUCT), 'Receipt exposed plaintext');
-        assertFrame(explode("\n", $receipt, 2)[1], $probe, 2);
+        assertFrame(explode("\n", $receipt, 2)[1], $probe, $compressedVersion);
         $dashboard->del($id);
         check($queue->repairDashboard() === 1, 'Receipt repair failed');
         assertEncrypted($jobs->getJobs([$id])->sole()->payload, $probe);
     }
     check(! CatalogImport::$processed && ! $queue->size(), 'Unexpected duplicate handler or backlog');
-    echo "PASS $client $driver transparent encrypted compression\n";
+    echo "PASS $client $driver IQ$compressedVersion transparent encrypted compression\n";
 }
 check($events > 0, 'Missing queue lifecycle events');
 echo "PASS $checks checks\n";

@@ -70,6 +70,20 @@ foreach (['default', 'horizon'] as $name) {
 verify(config('database.redis.client') === 'phpredis' && config('database.redis.options.prefix') === "$prefix:q:"
     && config('database.redis.horizon.options.prefix') === "$prefix:h:", 'Expected isolated PhpRedis connections');
 
+// A fleet rollout must be able to identify readers before enabling writes.
+config([
+    'app.key' => 'base64:'.base64_encode(random_bytes(32)),
+    'queue.connections.preflight' => [
+        'driver' => 'redis-id', 'connection' => 'default', 'queue' => 'preflight',
+        'codec' => 'zstd', 'pack_encrypted' => true, 'compress_encrypted' => false,
+    ],
+]);
+$kernel = app(\Illuminate\Contracts\Console\Kernel::class);
+verify($kernel->call('id-queue:check', ['connection' => 'preflight']) === 0, 'Failed reader preflight');
+$checked = json_decode($kernel->output(), true, flags: JSON_THROW_ON_ERROR);
+verify($checked['readable_frame_versions'] === [1, 2, 3] && $checked['pack_encrypted']
+    && $checked['packable_envelope'] && ! $checked['compress_encrypted'], 'Unexpected packing capabilities');
+
 config(['database.connections.probe' => ['driver' => 'sqlite', 'database' => ':memory:']]);
 $db = app('db')->connection('probe');
 foreach (['redis-id', 'horizon-id'] as $driver) {

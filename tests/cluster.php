@@ -6,6 +6,7 @@ use IdQueue\DashboardReceipts;
 use IdQueue\DashboardRepository;
 use IdQueue\ServiceProvider;
 use IdQueue\Store;
+use Illuminate\Contracts\Queue\ShouldBeEncrypted;
 use Laravel\Horizon\Contracts\JobRepository;
 use Laravel\Horizon\Contracts\MetricsRepository;
 use Laravel\Horizon\Horizon;
@@ -233,6 +234,75 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
     }
     check($other->hget($otherKey.':bodies', 'sentinel') === 'untouched', 'Touched a different application prefix');
     $other->del($otherKey.':bodies');
+}
+
+final class ClusterEncryptedProbe implements ShouldBeEncrypted
+{
+    public static array $delivered = [];
+
+    public function __construct(public string $items) {}
+
+    public function handle(): void
+    {
+        self::$delivered[] = $this->items;
+    }
+}
+
+$items = '';
+for ($i = 0; $i < 1024; $i++) {
+    $items .= "cluster-product-$i\0".($i * 673 % 9989)."\n";
+}
+$probe = new ClusterEncryptedProbe($items);
+foreach (['redis-id', 'horizon-id'] as $driver) {
+    $horizon = $driver === 'horizon-id';
+    $name = "packed-$driver";
+    $options = [
+        'driver' => $driver, 'connection' => 'jobs', 'queue' => $name, 'codec' => 'zstd',
+        'mirror_bodies' => true, 'dashboard_receipts' => $horizon,
+    ];
+    foreach ([[false, false], [true, false], [true, true]] as [$compress, $exclude]) {
+        config(["queue.connections.$name" => $options + [
+            'pack_encrypted' => true,
+            'compress_encrypted' => $compress,
+            'exclude_encrypted' => $exclude ? [ClusterEncryptedProbe::class] : [],
+        ]]);
+        $writer = (clone app('queue'))->connection($name);
+        $id = $writer->push($probe);
+        $base = $writer->getQueue($name);
+        $member = $redis->lindex($base, 0);
+        $frame = $redis->hget($base.':bodies', $member);
+        check(str_starts_with($frame, $exclude ? "IQ\x01" : "IQ\x03"), 'Unexpected encrypted frame version');
+        check(Codec::compression($frame) === ($compress && ! $exclude ? 'zstd' : 'none'), 'Wrong encrypted codec');
+        check(! str_contains($frame, 'cluster-product-'), 'Plaintext exposed in Redis');
+        check($redis->hget($base.':mirror', $member) === $frame, 'Encrypted mirror differs');
+        if ($horizon) {
+            check($dashboard->hget($id, 'payload') === $frame, 'Encrypted dashboard frame differs');
+        }
+
+        // Simulate a rolling deployment. A reader with packing off restores the mirror.
+        config(["queue.connections.$name" => ['codec' => 'none', 'pack_encrypted' => false,
+            'compress_encrypted' => false] + $options]);
+        $reader = (clone app('queue'))->connection($name);
+        $redis->hdel($base.':bodies', $member);
+        $job = $reader->pop();
+        check($job->uuid() === $id && $redis->hget($base.':bodies', $member) === $frame, 'Mirror restore failed');
+        $job->release(0);
+        $retry = $reader->pop();
+        check($retry->attempts() === 2 && $retry->uuid() === $id, 'Encrypted retry lost identity');
+        check(app('encrypter')->decrypt($retry->payload()['data']['command']) === serialize($probe),
+            'Laravel could not recover the encrypted job');
+        $retry->fire();
+        check(ClusterEncryptedProbe::$delivered === [$items] && $reader->size() === 0, 'Encrypted delivery failed');
+        ClusterEncryptedProbe::$delivered = [];
+        check(! $redis->hlen($base.':mirror'), 'Encrypted mirror not cleared');
+        if ($horizon) {
+            $show = app(JobsController::class)->show($id);
+            check($show['status'] === 'completed' &&
+                app('encrypter')->decrypt($show['payload']->data->command) === serialize($probe),
+                'Horizon did not recover encrypted job details');
+            check(! $redis->hlen($base.':receipts') && ! $redis->zcard($base.':receipt-due'), 'Receipt leak');
+        }
+    }
 }
 
 echo "Redis Cluster ($client), three primaries, $checks checks passed".PHP_EOL;

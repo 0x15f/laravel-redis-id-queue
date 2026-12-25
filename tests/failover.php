@@ -11,7 +11,7 @@ use Laravel\Horizon\Horizon;
 
 use function Orchestra\Testbench\container;
 
-final class PromotionProbe
+class PromotionProbe
 {
     public static array $runs = [];
     public string $body;
@@ -23,6 +23,7 @@ final class PromotionProbe
 
     public function handle(): void
     {
+        check($this->body === str_repeat("item\0".$this->name, 1024), 'Job bytes changed across promotion');
         self::$runs[] = $this->name;
     }
 }
@@ -109,6 +110,8 @@ foreach ([
 ] as $key => $value) {
     $_ENV[$key] = $_SERVER[$key] = $value;
 }
+final class PackedPromotionProbe extends PromotionProbe implements \Illuminate\Contracts\Queue\ShouldBeEncrypted {}
+
 $app = container()->createApplication();
 set_exception_handler(static function (Throwable $error): never {
     fwrite(STDERR, $error.PHP_EOL);
@@ -130,6 +133,8 @@ config([
         'driver' => 'horizon-id',
         'connection' => 'jobs',
         'codec' => 'zstd',
+        'compress_encrypted' => true,
+        'pack_encrypted' => true,
         'queue' => $name,
         'retry_after' => 90,
         'mirror_bodies' => true,
@@ -162,19 +167,22 @@ check($replica !== null, 'No replica for target primary');
 
 $doneId = $queue->push(new PromotionProbe('done'));
 $queue->pop()->fire();
-$receiptId = $queue->push(new PromotionProbe('receipt'));
+$receiptId = $queue->push(new PackedPromotionProbe('receipt'));
 $receipt = $queue->pop();
 $store = new Store($transport, $base, true);
 check($store->ack($receipt->member, $receipt->token, DashboardReceipts::header($receipt), $clock->timestamp - 1),
     'Missing interrupted completion receipt');
 $activeId = $queue->push(new PromotionProbe('active'));
 $active = $queue->pop();
-$expiredId = $queue->push(new PromotionProbe('expired'));
+$expiredId = $queue->push(new PackedPromotionProbe('expired'));
 $expired = $queue->pop();
-$retryId = $queue->push(new PromotionProbe('retry'));
+$retryId = $queue->push(new PackedPromotionProbe('retry'));
 $queue->pop()->release(30);
-$readyId = $queue->push(new PromotionProbe('ready'));
+$readyId = $queue->push(new PackedPromotionProbe('ready'));
 check($queue->size() === 4 && $queue->reservedSize() === 2 && $queue->delayedSize() === 1, 'Unexpected initial queue');
+foreach ([$receiptId, $expiredId, $retryId, $readyId] as $id) {
+    check(str_starts_with($dashboard->hget($id, 'payload'), "IQ\x03\x01"), 'Expected packed encrypted record');
+}
 check(Codec::compression($dashboard->hget($readyId, 'payload')) === 'zstd', 'Expected compact Horizon record');
 
 $crash = getenv('IDQ_CRASH_TEST') === '1';

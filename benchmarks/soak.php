@@ -89,6 +89,7 @@ function connectApp(string $prefix): array
             'driver' => 'horizon-id', 'connection' => 'default', 'queue' => CHANNEL,
             'retry_after' => 4, 'codec' => 'zstd', 'required_codecs' => ['zstd'],
             'compress_encrypted' => true, 'mirror_bodies' => true,
+            'pack_encrypted' => getenv('SOAK_PACK_ENCRYPTED') === '1',
             'dashboard_receipts' => getenv('SOAK_REUSE_PENDING') !== '1',
         ],
     ]);
@@ -228,7 +229,8 @@ function auditHistory($audit, $queue, int $jobs): array
             check($body['attempts'] === $attempts && $body['uuid'] === $uuid, "Stale attempt for $n");
             $frame = array_shift($frames);
             $size = strlen($frame);
-            check(str_starts_with($frame, $n % 2 ? "IQ\x01" : "IQ\x02")
+            $version = $n % 2 ? 1 : (config('queue.connections.soak.pack_encrypted') ? 3 : 2);
+            check(str_starts_with($frame, 'IQ'.chr($version))
                 && \IdQueue\Codec::compression($frame) === 'zstd', "Wrong stored format for $n");
             check($size > 0 && $size < strlen(productData($n)), "Compression missing for $n ($size bytes)");
             if ($n % 2 === 0) {
@@ -327,6 +329,7 @@ try {
     $means = auditHistory($audit, $queue, $jobs);
     echo json_encode([
         'client' => config('database.redis.client'), 'jobs' => $jobs,
+        'pack_encrypted' => config('queue.connections.soak.pack_encrypted'),
         'reuse_pending' => config('id-queue.reuse_pending'),
         'dashboard_receipts' => config('queue.connections.soak.dashboard_receipts'),
         'encrypted' => intdiv($jobs, 2), 'released' => intdiv($jobs, 5), 'crashed_after_reserve' => 1,

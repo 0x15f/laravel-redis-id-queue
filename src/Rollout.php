@@ -75,6 +75,7 @@ final class Rollout
             $entry['required_codecs'] = array_values(array_unique([
                 ...($entry['required_codecs'] ?? []), $entry['codec'],
             ]));
+            $entry['pack_encrypted'] ??= $options['pack_encrypted'] ?? false;
             // No new completion receipts when returning to JSON. Replay outstanding entries first.
             $entry['dashboard_receipts'] = $driver === 'horizon-id' && $dashboard === true
                 && ($entry['dashboard_receipts'] ?? $options['dashboard_receipts']);

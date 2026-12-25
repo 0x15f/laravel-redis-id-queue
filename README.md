@@ -23,6 +23,8 @@ In the [original size and tag benchmarks](BENCHMARK.md), 64 KiB synthetic catalo
 
 Small jobs containing only a model ID can use **more Redis memory** because of the extra bookkeeping. Encrypted compression adds CPU work on dispatch, reservation and dashboard reads. See the [encrypted-job measurements](docs/EncryptedBenchmarks.md) and [cost of recovery options](docs/Overhead.md) before sizing workers and Redis.
 
+**Already encrypting jobs?** The optional [IQ3 format](docs/Encryption.md#pack-encrypted-commands) removes Base64 overhead from the command in Redis and compact Horizon history. With Zstd level 3 enabled in both runs, packing alone [reduced median traffic by 39.4%](docs/PackedBenchmarks.md). It also helps [without compressing plaintext](docs/PackOnly.md). PHP CPU increased slightly at the median. **Keep packing off until every reader supports IQ3.** Older workers can quarantine these jobs.
+
 See the [performance comparison with v0.3.0](docs/Dispatch.md) and [validation report](docs/Validation.md) for migration and failover coverage, including known limitations.
 
 ## Requirements
@@ -89,6 +91,7 @@ Publish the optional config file with `php artisan vendor:publish --tag=id-queue
 | `ID_QUEUE_CODEC` | `zstd` | Choose `zstd`, `lz4` or `none` |
 | `ID_QUEUE_THRESHOLD` | `1024` | Minimum bytes to try compression. The encoded result must save at least 5% |
 | `ID_QUEUE_COMPRESS_ENCRYPTED` | `false` | Compress existing encrypted commands inside Laravel encryption |
+| `ID_QUEUE_PACK_ENCRYPTED` | `false` | Store eligible encrypted commands as binary in IQ3. Requires [compatible readers](docs/Encryption.md#pack-encrypted-commands) everywhere |
 | `ID_QUEUE_DASHBOARD` | `auto` | Follow the rollout or explicitly select `read`, `true` or `false` |
 | `ID_QUEUE_MIRROR_BODIES` | `false` | [Keep a second body hash](docs/Storage.md) for automatic repair |
 | `ID_QUEUE_REUSE_PENDING` | `false` | [Copy the pending payload inside standalone Redis](OPERATIONS.md#reuse-a-pending-horizon-payload) to reduce dispatch traffic. Requires a shared connection and extra Redis CPU |
@@ -100,7 +103,7 @@ For individual connections, the [manual drivers](docs/Migration.md#manual-config
 
 - **Duplicate delivery.** A lease token rejects stale acknowledgements, releases and failure callbacks. A worker can still crash after committing an external effect. Use an idempotency key at the destination. [Optional middleware](docs/Deduplication.md) can suppress overlapping and completed operations.
 - **Redis data loss.** Both body copies share a slot. A lost shard or evicted list can still lose jobs. Read the [memory pressure](docs/Pressure.md) and [failover](docs/Failover.md) guides.
-- **Unavailable decoders or keys.** A worker defers an unreadable encrypted frame when the required key is missing. Invalid frames with no usable copy go to quarantine. Keep previous application keys and decoders available for retained history.
+- **Unavailable decoders or keys.** Missing keys defer jobs when the driver must decrypt compressed commands. For uncompressed commands, Laravel decrypts at execution and a missing key can consume an attempt. Invalid frames with no usable copy go to quarantine. Keep previous application keys and decoders available for retained history.
 - **Interrupted writes.** A lost dispatch reply can leave a job queued. Check application state before retrying. Queue acknowledgement and dashboard updates use separate writes. Receipts can repair terminal history.
 
 This is a pre-1.0 package. [Concurrent and crash tests](docs/Soak.md) use synthetic data. Rehearse deployment and rollback against your own job classes, Redis topology and failure policy.

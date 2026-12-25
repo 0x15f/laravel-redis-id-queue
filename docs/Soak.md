@@ -15,6 +15,17 @@ Each client ran once on shared hardware with standalone loopback Redis. Timing i
 
 For the [post-v0.3.0 runs](Validation.md#performance-changes-after-v030), use 10,000 jobs per client. First run with `SOAK_REUSE_PENDING` unset, then repeat with `export SOAK_REUSE_PENDING=1`. The second run keeps mirrored bodies, disables dashboard receipts and checks that the pending record is available for reuse for every test frame of at least 512 bytes. Use separate output files.
 
+## Delivery with encrypted packing enabled
+
+Four more runs processed 10,000 jobs each, half encrypted. Each included 2,000 releases, 588 delayed jobs and a worker killed after reservation, before running the handler. The tests checked all 40,000 dashboard entries and found no missing or duplicate recorded effects or remaining live queue keys. Average stored encrypted dashboard payload size was about 1 KiB. CPU placement varied between runs. Use these for correctness checks only.
+
+| Mirrored bodies | Completion receipts | Pending payload reuse | Raw results |
+| --- | --- | --- | --- |
+| On | On | Off | [PhpRedis](../results/packed-delivery-0-phpredis.json) · [Predis](../results/packed-delivery-0-predis.json) |
+| On | Off | On | [PhpRedis](../results/packed-delivery-1-phpredis.json) · [Predis](../results/packed-delivery-1-predis.json) |
+
+Use the setup below with `SOAK_PACK_ENCRYPTED=1` and `SOAK_REUSE_PENDING=0` or `1` in the PHP environment. Set the job count to 10000.
+
 ## Reproduce
 
 Use the [test environment](../TESTING.md), Linux with pcntl and POSIX, and an isolated standalone Redis instance on 127.0.0.1 port 16381. PhpRedis is required for Zstd and memory sampling with either client. Unset `REDIS_URL` and start in the package checkout.

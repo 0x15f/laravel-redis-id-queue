@@ -12,9 +12,11 @@ use UnexpectedValueException;
 
 final class Codec
 {
-    // Magic + version, codec byte, big-endian raw size and CRC32 of raw bytes.
+    // Magic + version, codec byte, big-endian expanded size and CRC32.
+    // IQ3 includes the first eight header bytes in its checksum.
     private const MAGIC = "IQ\x01";
     private const ENCRYPTED = "IQ\x02";
+    private const PACKED = "IQ\x03";
     private const HEADER = 12;
     private const CODECS = ['none', 'zstd', 'lz4'];
     private const LIMIT = 32 * 1024 * 1024;
@@ -27,6 +29,7 @@ final class Codec
         private readonly int $threshold = 1024,
         private readonly bool $compressEncrypted = false,
         private readonly array $excludeEncrypted = [],
+        private readonly bool $packEncrypted = false,
     ) {
         if (! in_array($codec, self::CODECS, true) || $threshold < 0) {
             throw new InvalidArgumentException('Invalid queue codec or threshold.');
@@ -40,12 +43,17 @@ final class Codec
             throw new InvalidArgumentException('compress_encrypted must be a boolean.');
         }
 
+        $pack = $config['pack_encrypted'] ?? false;
+        if (! is_bool($pack)) {
+            throw new InvalidArgumentException('pack_encrypted must be a boolean.');
+        }
+
         $exclude = $config['exclude_encrypted'] ?? [];
         if (! is_array($exclude) || ! array_is_list($exclude) || count(array_filter($exclude, 'is_string')) !== count($exclude)) {
             throw new InvalidArgumentException('exclude_encrypted must be a list of job classes.');
         }
 
-        return new self($config['codec'] ?? 'zstd', $config['threshold'] ?? 1024, $encrypted, $exclude);
+        return new self($config['codec'] ?? 'zstd', $config['threshold'] ?? 1024, $encrypted, $exclude, $pack);
     }
 
     /**
@@ -84,15 +92,26 @@ final class Codec
         $encrypted = ($payload['job'] ?? null) === 'Illuminate\Queue\CallQueuedHandler@call'
             && ! str_starts_with($payload['data']['command'] ?? '', 'O:');
 
-        if ($encrypted && $this->compressEncrypted && $this->codec !== 'none'
+        $compress = $encrypted && $this->compressEncrypted && $this->codec !== 'none'
+            && is_string($payload['data']['command'] ?? null) && strlen($payload['data']['command']) >= $this->threshold;
+        if ($encrypted && ($compress || $this->packEncrypted)
             && ! in_array($payload['data']['commandName'] ?? null, $this->excludeEncrypted, true)
             && ! in_array($payload['displayName'] ?? null, $this->excludeEncrypted, true)
-            && is_string($payload['data']['command'] ?? null) && strlen($payload['data']['command']) >= $this->threshold) {
+            && is_string($payload['data']['command'] ?? null)) {
             $size = self::expandedSize($payload);
             self::checkSize($size);
-            $frame = $this->encodeEncrypted($payload, $size);
-            if ($frame !== null) {
-                return $frame;
+            if ($compress) {
+                $frame = $this->encodeEncrypted($payload, $size);
+                if ($frame !== null) {
+                    return $frame;
+                }
+            }
+
+            if ($this->packEncrypted) {
+                $frame = $this->packedFrame($payload, $size, "\x00", $size);
+                if ($frame !== null) {
+                    return $frame;
+                }
             }
         }
 
@@ -172,14 +191,63 @@ final class Codec
         }
 
         // Replace rather than assign through a possible caller reference.
+        $codec = $packed[3];
         $data = array_replace($payload['data'], ['command' => $cipher->encrypt($packed, false)]);
-        $body = serialize(array_replace($payload, ['data' => $data]));
+        unset($packed);
+        $payload = array_replace($payload, ['data' => $data]);
+        unset($data);
+        if ($this->packEncrypted) {
+            $storedSize = self::expandedSize($payload);
+            if ((self::HEADER + $storedSize) * 100 > $size * 95) {
+                return null;
+            }
+
+            $frame = $this->packedFrame($payload, $size, $codec, $storedSize);
+            if ($frame !== null) {
+                return $frame;
+            }
+        }
+
+        $body = serialize($payload);
         if ((self::HEADER + strlen($body)) * 100 > $size * 95) {
             return null;
         }
 
         // Use expanded size for delayed-job migration memory accounting.
-        return self::ENCRYPTED.$packed[3].pack('NN', $size, crc32($body)).$body;
+        return self::ENCRYPTED.$codec.pack('NN', $size, crc32($body)).$body;
+    }
+
+    private function packedFrame(#[\SensitiveParameter] array $payload, int $size, string $codec, int $storedSize): ?string
+    {
+        if (\ReflectionReference::fromArrayElement($payload, 'data')
+            || \ReflectionReference::fromArrayElement($payload['data'], 'command')) {
+            return null;
+        }
+        $command = PackedCommand::pack($payload['data']['command']);
+        if ($command === null) {
+            return null;
+        }
+
+        $payload['data']['command'] = $command;
+        $body = serialize($payload);
+        if ((self::HEADER + strlen($body)) * 100 > $storedSize * 95) {
+            return null;
+        }
+
+        // Include the codec in the checksum. A flipped bit must never turn
+        // a compressed command into a regular Laravel command or vice versa.
+        $prefix = self::PACKED.$codec.pack('N', $size);
+
+        return $prefix.self::checksum($prefix, $body).$body;
+    }
+
+    private static function checksum(string $prefix, #[\SensitiveParameter] string $body): string
+    {
+        $crc = hash_init('crc32b');
+        hash_update($crc, $prefix);
+        hash_update($crc, $body);
+
+        return hash_final($crc, true);
     }
 
     private function restoreEncrypted(array $payload, string $codec): array
@@ -209,7 +277,8 @@ final class Codec
     public static function compression(string $body): string
     {
         if (strlen($body) <= self::HEADER ||
-            (! str_starts_with($body, self::MAGIC) && ! str_starts_with($body, self::ENCRYPTED))) {
+            (! str_starts_with($body, self::MAGIC) && ! str_starts_with($body, self::ENCRYPTED)
+                && ! str_starts_with($body, self::PACKED))) {
             throw new UnexpectedValueException('Invalid queue frame or version.');
         }
 
@@ -230,14 +299,18 @@ final class Codec
         }
 
         $body = substr($bytes, self::HEADER);
-        $sealed = str_starts_with($bytes, self::ENCRYPTED);
+        $packed = str_starts_with($bytes, self::PACKED);
+        $sealed = $packed || str_starts_with($bytes, self::ENCRYPTED);
         $raw = $sealed ? $body : match ($codec) {
             'zstd' => $this->zstdDecompress($body, $size),
             'lz4' => $this->lz4Decompress($body, $size),
             'none' => $body,
         };
 
-        if ((! $sealed && strlen($raw) !== $size) || crc32($raw) !== $crc) {
+        $valid = $packed
+            ? self::checksum(substr($bytes, 0, 8), $raw) === substr($bytes, 8, 4)
+            : crc32($raw) === $crc;
+        if (! $valid || (! $sealed && strlen($raw) !== $size)) {
             throw new UnexpectedValueException('Queue frame failed integrity check.');
         }
 
@@ -252,6 +325,18 @@ final class Codec
 
         if ($sealed) {
             unset($raw, $body);
+
+            if ($packed) {
+                if (($payload['job'] ?? null) !== 'Illuminate\Queue\CallQueuedHandler@call') {
+                    throw new UnexpectedValueException('Invalid packed queue handler.');
+                }
+                $payload['data']['command'] = PackedCommand::unpack(
+                    $payload['data']['command'] ?? null, strlen($bytes) - self::HEADER, $size, $codec === 'none'
+                );
+                if ($codec === 'none') {
+                    return $payload;
+                }
+            }
 
             return $this->restoreEncrypted($payload, $codec);
         }

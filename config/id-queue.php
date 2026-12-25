@@ -7,6 +7,7 @@ return [
     'codec' => env('ID_QUEUE_CODEC', 'zstd'),
     'threshold' => env('ID_QUEUE_THRESHOLD', 1024),
     'compress_encrypted' => env('ID_QUEUE_COMPRESS_ENCRYPTED', false),
+    'pack_encrypted' => env('ID_QUEUE_PACK_ENCRYPTED', false),
     'exclude_encrypted' => [],
     'reuse_pending' => env('ID_QUEUE_REUSE_PENDING', false),
     'mirror_bodies' => env('ID_QUEUE_MIRROR_BODIES', false),

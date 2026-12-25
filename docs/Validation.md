@@ -2,6 +2,12 @@
 
 These checks used disposable Redis instances, synthetic jobs and clean Laravel applications. They establish compatibility for the combinations below. Production traffic, network topology and failover policies can give different results.
 
+## IQ3 reader and opt-in writer
+
+The [latest default benchmark](Frames.md) keeps packing disabled. The [encrypted matrix](PackedBenchmarks.md) isolates the opt-in setting and the [packing-only matrix](PackOnly.md) tests incompressible jobs and uncompressed baselines. Older measurements below predate IQ3. **The earlier mixed-version runs do not establish backward readability of IQ3.** Follow the [reader-first rollout](Encryption.md#deploy-readers-first).
+
+The new test runs covered Laravel 12.78, 13.48 and 13.49 and the separate 13.48 fixture with Horizon changes. Both clients exercised encrypted commands, releases, key changes, history and retries with packing off and on. The [codec tests](../tests/packed.php) cover CBC and GCM, precision differences, size limits, checksums and fallback. Missing LZ4 deferred compressed jobs in both formats without spending an attempt. Both clients passed planned promotion and forced primary failure with a mix of plain and packed jobs after replication. The [40,000-job delivery run](Soak.md#delivery-with-encrypted-packing-enabled) checks recovery before the handler executes. It cannot exclude duplicate external effects or data loss during an unreplicated write.
+
 ## Performance changes after v0.3.0
 
 The [comparison with v0.3.0](Dispatch.md) covers both Redis clients, plain and encrypted jobs, compact Horizon and no monitored tags. The [earlier polling benchmark](Polling.md) isolates idle and ready workers. The [current migration test](Due.md) covers delayed jobs and retries. Redis permissions must include EVALSHA and EVAL. Applications should treat internal queue members and lease tokens as opaque strings.

@@ -6,6 +6,8 @@ For the 0.3 rollout, see the [validation report](docs/Validation.md), [encrypted
 
 For changes after v0.3.0, run the [three-version comparison](docs/Dispatch.md#reproduce), [delayed jobs](docs/Due.md#reproduce), [inspection](docs/Inspection.md#reproduce), the [additional workloads](docs/Coverage.md#reproduce) and [idle, ready and delayed queue measurements](docs/Polling.md#reproduce) on separate disposable Redis instances. The [validation report](docs/Validation.md) includes the mixed-worker checks.
 
+For the IQ3 changes, reproduce the [default comparison](docs/Frames.md#reproduce), [encrypted packing](docs/PackedBenchmarks.md#reproduce) and [packing without compression](docs/PackOnly.md#reproduce). The standalone script includes [packed frames](tests/packed.php), both missing-decoder modes and the rollout checks. Run the [delivery workload](docs/Soak.md#delivery-with-encrypted-packing-enabled) separately.
+
 ## Rebuild the supplied results
 
 This function writes the CSVs, an offline explorer and the Markdown report in a scratch directory. The original files stay intact.

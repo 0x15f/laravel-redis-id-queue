@@ -23,13 +23,16 @@ chdir($argv[1]);
 $loader = require 'vendor/autoload.php';
 $loader->addPsr4('IdQueue\\', __DIR__.'/../src/');
 
-final class DeferProbe implements ShouldQueue
+class DeferProbe implements ShouldQueue
 {
     public function __construct(public string $body) {}
 }
 
+final class PackedDeferProbe extends DeferProbe implements \Illuminate\Contracts\Queue\ShouldBeEncrypted {}
+
+$packed = in_array('--packed', $argv, true);
 $prefix = 'defer_'.bin2hex(random_bytes(8));
-foreach (['REDIS_HOST' => '127.0.0.1', 'REDIS_CLIENT' => 'phpredis', 'REDIS_PREFIX' => "$prefix:q:",
+foreach (['APP_KEY' => 'base64:'.base64_encode(random_bytes(32)), 'REDIS_HOST' => '127.0.0.1', 'REDIS_CLIENT' => 'phpredis', 'REDIS_PREFIX' => "$prefix:q:",
     'HORIZON_PREFIX' => "$prefix:h:", 'CACHE_STORE' => 'array'] as $key => $value) {
     $_ENV[$key] = $_SERVER[$key] = $value;
 }
@@ -49,6 +52,7 @@ verify(config('database.redis.client') === 'phpredis' && config('database.redis.
 
 foreach (['redis-id', 'horizon-id'] as $driver) {
     config(["queue.connections.$driver" => [
+        'compress_encrypted' => $packed, 'pack_encrypted' => $packed,
         'driver' => $driver, 'connection' => 'default', 'queue' => $driver, 'codec' => 'lz4',
     ]]);
     $queue = app('queue')->connection($driver);
@@ -59,9 +63,11 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
     Carbon::setTestNow($now);
 
     try {
-        $queue->push(new DeferProbe(str_repeat('queue-data', 2048)));
+        $class = $packed ? PackedDeferProbe::class : DeferProbe::class;
+        $queue->push(new $class(str_repeat('queue-data', 2048)));
         $id = $redis->lindex($key, 0);
         $bytes = $redis->hget("$key:bodies", $id);
+        verify(ord($bytes[2]) === ($packed ? 3 : 1), 'Unexpected queue frame');
         verify(Codec::compression($bytes) === 'lz4', 'Job must require LZ4');
         verify($redis->hget("$key:attempts", $id) === '0', 'Invalid starting attempt count');
 

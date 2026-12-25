@@ -17,6 +17,8 @@ The queue uses Lua to change membership and update leases atomically. Both the q
 
 If the same named connection handles a compressed cache, give the queue a dedicated connection pointing at the same Redis database and prefix. Leave the cache connection untouched. Predis must throw exceptions on Redis failures. Use [these settings](Cluster.md) for native Redis Cluster.
 
+**Planning to pack encrypted jobs?** Keep `ID_QUEUE_PACK_ENCRYPTED=false` during a mixed-version deployment. [Upgrade every reader before enabling IQ3](Encryption.md#deploy-readers-first). v0.3.0 workers can quarantine IQ3 entries. Leave compatible readers in service during rollback until both queues and retained history are clear.
+
 ## Rollout stages
 
 | `ID_QUEUE_MODE` | Producers write | Workers read | Default Horizon behavior |

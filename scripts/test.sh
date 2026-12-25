@@ -27,6 +27,7 @@ if (!defined("Redis::COMPRESSION_ZSTD") || !method_exists(Redis::class, "_compre
 '
 php tests/codec.php
 php tests/codec-performance.php "$horizon"
+php tests/packed.php "$horizon"
 php tests/required-codecs.php
 php -n tests/required-codecs.php missing
 php -n tests/required-codecs.php broken
@@ -41,8 +42,10 @@ for client in phpredis predis; do
     for test in rollout migration encrypted transparent history pending-frame timers deduplication recovery receipts store-performance transition-safety stale-failure; do
         REDIS_CLIENT="$client" php "tests/$test.php" "$horizon"
     done
+    REDIS_CLIENT="$client" php tests/transparent.php "$horizon" --packed
     REDIS_CLIENT="$client" php tests/stale-failure.php "$horizon" compact
 done
 php tests/operations.php "$horizon"
 php -d disable_functions=lz4_uncompress_raw tests/defer.php "$horizon"
+php -d disable_functions=lz4_uncompress_raw tests/defer.php "$horizon" --packed
 REDIS_PORT=16384 php tests/concurrency.php "$horizon"

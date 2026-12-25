@@ -25,8 +25,9 @@ final class Framework
         return false;
     }
 
-    public static function inspected(string|array $payload, string $queue): object
+    public static function inspected(string|array $json, string $queue): object
     {
+        $payload = $json;
         if (is_string($payload)) {
             if (class_exists(InspectedJob::class)) {
                 return InspectedJob::fromPayload($payload, queue: $queue);

@@ -1,0 +1,26 @@
+--- horizon.php
++++ horizon.php
+@@ -117,0 +118 @@
++    'pack_encrypted' => getenv('BENCH_PACK') === '1',
+@@ -139 +140 @@
+-if ($port !== 16385 || ! getenv('BENCH_REDIS_ID')
++if ($port !== 16431 || ! getenv('BENCH_REDIS_ID')
+@@ -177 +178,3 @@
+-    $data = Fixtures::make($kind, $size, $i);
++    $data = $kind === 'binary'
++        ? (new Random\Randomizer(new Random\Engine\Xoshiro256StarStar($i)))->getBytes($size)
++        : Fixtures::make($kind, $size, $i);
+@@ -239,0 +243,2 @@
++$frame_bytes = 0;
++$version = getenv('BENCH_PACK') === '1' ? 3 : (($kind === 'binary' || $size === 256) ? 1 : 2);
+@@ -258,0 +264,4 @@
++    if (! str_starts_with($bytes, 'IQ'.chr($version))) {
++        throw new RuntimeException("Expected IQ$version for $kind ($size B), got ".bin2hex(substr($bytes, 0, 4)));
++    }
++    $frame_bytes += strlen($bytes);
+@@ -262 +271 @@
+-        || hash('xxh3', $encrypted ? app('encrypter')->decrypt($command) : $command) !== $expected[$i]) {
++        || app('encrypter')->decrypt($command) !== serialize($jobs[$i])) {
+@@ -295 +304 @@
+-echo json_encode(compact('mode', 'transport', 'encrypted', 'codec', 'kind', 'size', 'n', 'repeat', 'monitored', 'compressed',
++echo json_encode(compact('version', 'frame_bytes', 'mode', 'transport', 'encrypted', 'codec', 'kind', 'size', 'n', 'repeat', 'monitored', 'compressed',
