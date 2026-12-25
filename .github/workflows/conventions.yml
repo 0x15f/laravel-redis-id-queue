@@ -1,0 +1,25 @@
+name: Conventions
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  conventions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check package metadata
+        run: |
+          test "$(jq -r '.name' composer.json)" = "0x15f/laravel-redis-id-queue"
+          test "$(jq -r '.["."]' .release-please-manifest.json)" = "$(cat VERSION)"
+          git diff --check
+      - name: Check conventional pull request title
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          printf '%s\n' "$PR_TITLE" | grep -Eq '^(feat|fix|perf|chore|docs|test|ci|build|style|refactor|revert)(\([^)]+\))?!?: .+'

@@ -1,0 +1,687 @@
+diff --git a/release/src/Codec.php b/orig/src/Codec.php
+index a15bf3c..be32e1c 100644
+--- a/release/src/Codec.php
++++ b/orig/src/Codec.php
+@@ -156,11 +156,8 @@ final class Codec
+             throw new UnexpectedValueException('Invalid Zstd content size.');
+         }
+ 
+-        // A worker configuration failure must not mark a valid job as corrupt.
+-        $helper = $this->zstd();
+-
+         try {
+-            return $helper->_uncompress($body);
++            return $this->zstd()->_uncompress($body);
+         } catch (RedisException $e) {
+             throw new UnexpectedValueException('Invalid Zstd payload.', 0, $e);
+         }
+diff --git a/release/src/DashboardPayload.php b/release/src/DashboardPayload.php
+deleted file mode 100644
+index 8336b02..0000000
+--- a/release/src/DashboardPayload.php
++++ /dev/null
+@@ -1,24 +0,0 @@
+-<?php
+-
+-namespace IdQueue;
+-
+-use Laravel\Horizon\JobPayload;
+-
+-/** Make the same binary frame available to synchronous listeners on enqueue. */
+-final class DashboardPayload extends JobPayload
+-{
+-    public function __construct(
+-        JobPayload $original,
+-        public readonly string $connectionName,
+-        public readonly string $queueName,
+-        private readonly ?string $frame = null,
+-    ) {
+-        $this->value = $original->value;
+-        $this->decoded = $original->decoded;
+-    }
+-
+-    public function frame(): ?string
+-    {
+-        return $this->frame;
+-    }
+-}
+diff --git a/release/src/DashboardRepository.php b/release/src/DashboardRepository.php
+deleted file mode 100644
+index 193e94d..0000000
+--- a/release/src/DashboardRepository.php
++++ /dev/null
+@@ -1,269 +0,0 @@
+-<?php
+-
+-namespace IdQueue;
+-
+-use Carbon\CarbonImmutable;
+-use Illuminate\Contracts\Redis\Factory;
+-use Illuminate\Support\Collection;
+-use Laravel\Horizon\JobPayload;
+-use Laravel\Horizon\Repositories\RedisJobRepository;
+-
+-/**
+- * Preserve Horizon's indexes and JSON API alongside binary dashboard records.
+- * The internal attempt counter orders events from concurrent workers.
+- */
+-final class DashboardRepository extends RedisJobRepository
+-{
+-    private Codec $reader;
+-
+-    public function __construct(Factory $redis)
+-    {
+-        parent::__construct($redis);
+-        $this->keys[] = 'iq_attempts';
+-        $this->reader = new Codec('none');
+-    }
+-
+-    private function enabled($connection): bool
+-    {
+-        return config('id-queue.dashboard') === true
+-            && config("queue.connections.$connection.driver") === 'horizon-id';
+-    }
+-
+-    private function frame($connection, JobPayload $payload): string
+-    {
+-        if ($payload instanceof DashboardPayload && $payload->frame() !== null) {
+-            return $payload->frame();
+-        }
+-
+-        $options = config("queue.connections.$connection");
+-
+-        return (new Codec($options['codec'] ?? 'zstd', $options['threshold'] ?? 1024))
+-            ->encode($payload->decoded);
+-    }
+-
+-    private function timestamp(): string
+-    {
+-        return str_replace(',', '.', microtime(true));
+-    }
+-
+-    private function expires(int $minutes): int
+-    {
+-        return CarbonImmutable::now()->addMinutes($minutes)->getTimestamp();
+-    }
+-
+-    public function pushed($connection, $queue, JobPayload $payload)
+-    {
+-        if (! $this->enabled($connection)) {
+-            return parent::pushed($connection, $queue, $payload);
+-        }
+-
+-        Script::run($this->connection(), <<<'LUA'
+-redis.call('zadd', KEYS[2], -ARGV[2], ARGV[1])
+-redis.call('zadd', KEYS[3], -ARGV[2], ARGV[1])
+-redis.call('hset', KEYS[1], 'id', ARGV[1], 'connection', ARGV[3], 'queue', ARGV[4],
+-    'name', ARGV[5], 'status', 'pending', 'payload', ARGV[6], 'iq_attempts', ARGV[7],
+-    'created_at', ARGV[2], 'updated_at', ARGV[2])
+-return redis.call('expireat', KEYS[1], ARGV[8])
+-LUA, 3, $payload->id(), 'recent_jobs', 'pending_jobs', $payload->id(), $this->timestamp(),
+-            $connection, $queue, $payload->displayName(), $this->frame($connection, $payload),
+-            $payload->decoded['attempts'] ?? 0, $this->expires($this->pendingJobExpires));
+-    }
+-
+-    /**
+-     * The ready list is visible before the migration event arrives. Never undo
+-     * a newer reservation or a terminal state, including during hash recovery.
+-     * Pass one attempt per key. Only missing or legacy rows need a second call.
+-     */
+-    private function transition($connection, $queue, array $jobs, $delay, bool $restore = false): void
+-    {
+-        $keys = [];
+-        $args = [$this->timestamp(), $delay === null ? '' : (string) $delay];
+-        foreach ($jobs as $payload) {
+-            $keys[] = $payload->id();
+-            $args[] = $payload->decoded['attempts'] ?? 0;
+-        }
+-        if ($restore) {
+-            $payload = $jobs[0];
+-            $keys[] = 'recent_jobs';
+-            $keys[] = 'pending_jobs';
+-            array_push($args, $payload->id(), $connection, $queue, $payload->displayName(),
+-                $this->frame($connection, $payload), $this->expires($this->pendingJobExpires));
+-        }
+-
+-        $missing = Script::run($this->connection(), <<<'LUA'
+-local missing = {}
+-local restore = #ARGV ~= #KEYS + 2
+-for i = 1, restore and 1 or #KEYS do
+-    local key, attempt = KEYS[i], ARGV[i + 2]
+-    local status = redis.call('hget', key, 'status')
+-    local previous = tonumber(redis.call('hget', key, 'iq_attempts')) or -1
+-    if status ~= 'completed' and status ~= 'failed' and previous <= tonumber(attempt) then
+-        local complete = previous >= 0 and redis.call('hexists', key, 'payload') == 1
+-            and redis.call('hexists', key, 'id') == 1
+-        if not complete and restore then
+-            redis.call('zadd', KEYS[2], -ARGV[1], ARGV[4])
+-            redis.call('zadd', KEYS[3], -ARGV[1], ARGV[4])
+-            redis.call('hset', key, 'id', ARGV[4], 'connection', ARGV[5], 'queue', ARGV[6],
+-                'name', ARGV[7], 'payload', ARGV[8], 'created_at', ARGV[1])
+-        end
+-        if not complete and not restore then
+-            missing[#missing + 1] = i
+-        elseif ARGV[2] == '' then
+-            redis.call('hset', key, 'status', 'reserved', 'iq_attempts', attempt,
+-                'updated_at', ARGV[1], 'reserved_at', ARGV[1])
+-        else
+-            redis.call('hset', key, 'status', 'pending', 'iq_attempts', attempt,
+-                'updated_at', ARGV[1], 'delay', ARGV[2])
+-        end
+-        if not complete and restore then redis.call('expireat', key, ARGV[9]) end
+-    end
+-end
+-return missing
+-LUA, count($keys), ...$keys, ...$args);
+-
+-        foreach ($missing as $index) {
+-            $this->transition($connection, $queue, [$jobs[$index - 1]], $delay, true);
+-        }
+-    }
+-
+-    public function reserved($connection, $queue, JobPayload $payload)
+-    {
+-        if (! $this->enabled($connection)) {
+-            return parent::reserved($connection, $queue, $payload);
+-        }
+-
+-        $this->transition($connection, $queue, [$payload], null);
+-    }
+-
+-    public function released($connection, $queue, JobPayload $payload, $delay = 0)
+-    {
+-        if (! $this->enabled($connection)) {
+-            return parent::released($connection, $queue, $payload, $delay);
+-        }
+-
+-        $this->transition($connection, $queue, [$payload], $delay);
+-    }
+-
+-    public function migrated($connection, $queue, Collection $payloads)
+-    {
+-        if (! $this->enabled($connection)) {
+-            return parent::migrated($connection, $queue, $payloads);
+-        }
+-
+-        foreach ($payloads->chunk(100) as $chunk) {
+-            $this->transition($connection, $queue, $chunk->values()->all(), 0);
+-        }
+-    }
+-
+-    public function completed(JobPayload $payload, $failed = false, $silenced = false)
+-    {
+-        if (! $payload instanceof DashboardPayload || ! $this->enabled($payload->connectionName)) {
+-            return parent::completed($payload, $failed, $silenced);
+-        }
+-
+-        // Laravel emits JobDeleted during fail(), followed by JobFailed.
+-        if (! $failed && ! $this->finish($payload->connectionName, $payload->queueName, $payload,
+-            $silenced ? 'silenced_jobs' : 'completed_jobs', $this->completedJobExpires)) {
+-            return;
+-        }
+-
+-        if ($payload->isRetry()) {
+-            $this->updateRetryInformationOnParent($payload, $failed);
+-        }
+-    }
+-
+-    public function remember($connection, $queue, JobPayload $payload)
+-    {
+-        if (! $this->enabled($connection)) {
+-            return parent::remember($connection, $queue, $payload);
+-        }
+-
+-        $this->finish($connection, $queue, $payload, 'monitored_jobs', $this->monitoredJobExpires);
+-    }
+-
+-    public function failed($exception, $connection, $queue, JobPayload $payload)
+-    {
+-        if (! $this->enabled($connection)) {
+-            return parent::failed($exception, $connection, $queue, $payload);
+-        }
+-
+-        $this->finish($connection, $queue, $payload, 'failed_jobs', $this->failedJobExpires, $exception);
+-    }
+-
+-    /**
+-     * A handler may outlive the pending TTL. Rebuild the full record only when
+-     * needed and recheck the attempt in the same script as the index writes.
+-     */
+-    private function finish($connection, $queue, JobPayload $payload, string $index, int $ttl, $exception = null): bool
+-    {
+-        $keys = [$payload->id(), $index, 'pending_jobs'];
+-        $args = [$payload->id(), $this->timestamp(), $payload->decoded['attempts'] ?? 0,
+-            $this->expires($ttl), $index];
+-        if ($exception !== null) {
+-            array_push($keys, 'recent_failed_jobs', 'completed_jobs', 'silenced_jobs');
+-            array_push($args, (string) $exception, method_exists($exception, 'context')
+-                ? (string) json_encode($exception->context()) : '');
+-        }
+-
+-        $script = <<<'LUA'
+-local status = redis.call('hget', KEYS[1], 'status')
+-local previous = tonumber(redis.call('hget', KEYS[1], 'iq_attempts')) or -1
+-if previous > tonumber(ARGV[3]) or status == 'failed'
+-    or (status == 'completed' and ARGV[5] ~= 'monitored_jobs') then return 0 end
+-if previous < 0 or redis.call('hexists', KEYS[1], 'payload') == 0 or redis.call('hexists', KEYS[1], 'id') == 0 then
+-    if not ARGV[8] then return -1 end
+-    redis.call('hset', KEYS[1], 'id', ARGV[1], 'connection', ARGV[8], 'queue', ARGV[9],
+-        'name', ARGV[10], 'payload', ARGV[11], 'created_at', ARGV[2])
+-end
+-redis.call('zadd', KEYS[2], -ARGV[2], ARGV[1])
+-redis.call('zrem', KEYS[3], ARGV[1])
+-redis.call('hset', KEYS[1], 'iq_attempts', ARGV[3])
+-if ARGV[5] == 'failed_jobs' then
+-    redis.call('zadd', KEYS[4], -ARGV[2], ARGV[1])
+-    redis.call('zrem', KEYS[5], ARGV[1])
+-    redis.call('zrem', KEYS[6], ARGV[1])
+-    redis.call('hset', KEYS[1], 'status', 'failed', 'failed_at', ARGV[2],
+-        'exception', ARGV[6], 'context', ARGV[7])
+-elseif status ~= 'completed' then
+-    redis.call('hset', KEYS[1], 'status', 'completed', 'completed_at', ARGV[2])
+-end
+-redis.call('expireat', KEYS[1], ARGV[4])
+-return 1
+-LUA;
+-        $result = Script::run($this->connection(), $script, count($keys), ...$keys, ...$args);
+-        if ($result === -1) {
+-            $args = array_pad($args, 7, '');
+-            array_push($args, $connection, $queue, $payload->displayName(), $this->frame($connection, $payload));
+-            $result = Script::run($this->connection(), $script, count($keys), ...$keys, ...$args);
+-        }
+-
+-        return $result === 1;
+-    }
+-
+-    public function getJobs(array $ids, $indexFrom = 0)
+-    {
+-        return parent::getJobs($ids, $indexFrom)->each(fn ($job) => $this->expand($job));
+-    }
+-
+-    public function findFailed($id)
+-    {
+-        $job = parent::findFailed($id);
+-
+-        return $job ? $this->expand($job) : null;
+-    }
+-
+-    private function expand(object $job): object
+-    {
+-        if (is_string($job->payload) && str_starts_with($job->payload, 'IQ')) {
+-            $value = $this->reader->decode($job->payload);
+-            if (is_numeric($job->iq_attempts)) {
+-                $value['attempts'] = (int) $job->iq_attempts;
+-            }
+-            $job->payload = json_encode($value, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+-        }
+-
+-        unset($job->iq_attempts);
+-
+-        return $job;
+-    }
+-}
+diff --git a/release/src/HorizonFailure.php b/release/src/HorizonFailure.php
+deleted file mode 100644
+index 4d18065..0000000
+--- a/release/src/HorizonFailure.php
++++ /dev/null
+@@ -1,19 +0,0 @@
+-<?php
+-
+-namespace IdQueue;
+-
+-use Illuminate\Queue\Events\JobFailed;
+-use Laravel\Horizon\Listeners\MarshalFailedEvent;
+-
+-/** A worker whose lease expired cannot mark its replacement's job as failed. */
+-final class HorizonFailure extends MarshalFailedEvent
+-{
+-    public function handle(JobFailed $event)
+-    {
+-        if ($event->job instanceof Job && ! $event->job->acknowledged) {
+-            return;
+-        }
+-
+-        parent::handle($event);
+-    }
+-}
+diff --git a/release/src/HorizonMetrics.php b/release/src/HorizonMetrics.php
+deleted file mode 100644
+index b84b3f9..0000000
+--- a/release/src/HorizonMetrics.php
++++ /dev/null
+@@ -1,37 +0,0 @@
+-<?php
+-
+-namespace IdQueue;
+-
+-use Laravel\Horizon\Events\JobDeleted;
+-use Laravel\Horizon\Listeners\UpdateJobMetrics;
+-use Laravel\Horizon\LuaScripts;
+-use Laravel\Horizon\Repositories\RedisMetricsRepository;
+-
+-/** Update both counters in one round trip using Horizon's own averaging logic. */
+-final class HorizonMetrics extends UpdateJobMetrics
+-{
+-    public function handle(JobDeleted $event)
+-    {
+-        if (! $event->job instanceof Job || $this->metrics::class !== RedisMetricsRepository::class) {
+-            return parent::handle($event);
+-        }
+-
+-        if ($event->job->hasFailed()) {
+-            return;
+-        }
+-
+-        $id = $event->payload->id();
+-        $elapsed = $this->watch->check($id) ?: 0;
+-        static $script;
+-        $script ??= "local function update(KEYS)\n".LuaScripts::updateMetrics()."\nend\n".
+-            "update({KEYS[1], KEYS[2]})\nupdate({KEYS[3], KEYS[4]})\nreturn 1";
+-
+-        Script::run($this->metrics->connection(), $script, 4,
+-            'queue:'.$event->job->getQueue(), 'measured_queues',
+-            'job:'.$event->payload->displayName(), 'measured_jobs',
+-            str_replace(',', '.', (string) $elapsed)
+-        );
+-
+-        $this->watch->forget($id);
+-    }
+-}
+diff --git a/release/src/HorizonTags.php b/release/src/HorizonTags.php
+deleted file mode 100644
+index fc38b37..0000000
+--- a/release/src/HorizonTags.php
++++ /dev/null
+@@ -1,13 +0,0 @@
+-<?php
+-
+-namespace IdQueue;
+-
+-use Laravel\Horizon\Repositories\RedisTagRepository;
+-
+-final class HorizonTags extends RedisTagRepository
+-{
+-    public function monitored(array $tags)
+-    {
+-        return $tags === [] ? [] : parent::monitored($tags);
+-    }
+-}
+diff --git a/release/src/IdQueue.php b/orig/src/IdQueue.php
+index a09a2b1..7cf8dc4 100644
+--- a/release/src/IdQueue.php
++++ b/orig/src/IdQueue.php
+@@ -108,9 +108,7 @@ final class IdQueue extends RedisQueue
+ 
+         $body = $this->codec->encode($value);
+         if ($this->horizon) {
+-            $event = new JobPending('{}');
+-            $event->payload = new DashboardPayload($prepared, $this->getConnectionName(), $this->name($queue), $body);
+-            $this->event($queue, $event);
++            $this->event($queue, new JobPending($json));
+         }
+ 
+         $this->store($queue)->push(
+@@ -119,9 +117,7 @@ final class IdQueue extends RedisQueue
+         );
+ 
+         if ($this->horizon) {
+-            $event = new JobPushed('{}');
+-            $event->payload = $prepared;
+-            $this->event($queue, $event);
++            $this->event($queue, new JobPushed($json));
+         }
+ 
+         return $value['id'] ?? $value['uuid'] ?? null;
+@@ -175,43 +171,31 @@ final class IdQueue extends RedisQueue
+         try {
+             $value = $this->codec->decode($body);
+             $value['attempts'] = (int) $attempts;
+-        } catch (\UnexpectedValueException|\LengthException $error) {
+-            $store->quarantine($id, $token);
+-            throw $error;
+         } catch (Throwable $error) {
+-            $store->defer($id, $token, $this->currentTime() + 60);
++            $store->quarantine($id, $token);
+             throw $error;
+         }
+ 
+         $job = new Job($this->container, $this, $value, $this->connectionName,
+             enum_value($queue) ?: $this->default, $id, $token);
+         if ($this->horizon) {
+-            $this->reservedEvent($queue, new JobReserved('{}'), $job);
++            $this->event($queue, new JobReserved($job->getReservedJob()));
+         }
+ 
+         return $job;
+     }
+ 
+-    private function reservedEvent($queue, object $event, Job $job): void
+-    {
+-        $event->payload->value = $job->getReservedJob();
+-        $event->payload->decoded = array_replace($job->payload(), ['attempts' => $job->attempts()]);
+-        $event->payload = new DashboardPayload($event->payload, $this->getConnectionName(), $this->name($queue));
+-        $this->event($queue, $event);
+-    }
+-
+     public function deleteReserved($queue, $job)
+     {
+-        $job->acknowledged = $this->store($queue)->ack($job->member, $job->token);
+-        if ($job->acknowledged && $this->horizon) {
+-            $this->reservedEvent($queue, new JobDeleted($job, '{}'), $job);
++        if ($this->store($queue)->ack($job->member, $job->token) && $this->horizon) {
++            $this->event($queue, new JobDeleted($job, $job->getReservedJob()));
+         }
+     }
+ 
+     public function deleteAndRelease($queue, $job, $delay)
+     {
+         if ($this->store($queue)->release($job->member, $job->token, $this->availableAt($delay)) && $this->horizon) {
+-            $this->reservedEvent($queue, new JobReleased('{}', $delay), $job);
++            $this->event($queue, new JobReleased($job->getReservedJob(), $delay));
+         }
+     }
+ 
+diff --git a/release/src/Job.php b/orig/src/Job.php
+index 923ac68..2a1eddd 100644
+--- a/release/src/Job.php
++++ b/orig/src/Job.php
+@@ -7,8 +7,6 @@ use Illuminate\Queue\Jobs\RedisJob;
+ 
+ final class Job extends RedisJob
+ {
+-    public bool $acknowledged = false;
+-
+     public function __construct(
+         Container $container,
+         IdQueue $redis,
+diff --git a/release/src/Script.php b/release/src/Script.php
+deleted file mode 100644
+index f121d5f..0000000
+--- a/release/src/Script.php
++++ /dev/null
+@@ -1,47 +0,0 @@
+-<?php
+-
+-namespace IdQueue;
+-
+-use Illuminate\Redis\Connections\Connection;
+-use RuntimeException;
+-
+-final class Script
+-{
+-    /**
+-     * Send only the script digest on warmed connections. A definite NOSCRIPT
+-     * means nothing ran. Never replay an ambiguous write after a network error.
+-     */
+-    public static function run(Connection $connection, string $script, int $keys, mixed ...$args): mixed
+-    {
+-        $client = $connection->client();
+-
+-        if (! $client instanceof \Redis) {
+-            return $connection->eval($script, $keys, ...$args);
+-        }
+-
+-        $client->clearLastError();
+-        try {
+-            $result = $client->evalSha(sha1($script), $args, $keys);
+-            $error = $client->getLastError();
+-
+-            if (! $error) {
+-                return $result;
+-            }
+-            if (! str_starts_with($error, 'NOSCRIPT')) {
+-                throw new RuntimeException($error);
+-            }
+-        } catch (\RedisException $e) {
+-            if (! str_starts_with($e->getMessage(), 'NOSCRIPT')) {
+-                throw $e;
+-            }
+-        }
+-
+-        $client->clearLastError();
+-        $result = $connection->eval($script, $keys, ...$args);
+-        if ($error = $client->getLastError()) {
+-            throw new RuntimeException($error);
+-        }
+-
+-        return $result;
+-    }
+-}
+diff --git a/release/src/ServiceProvider.php b/orig/src/ServiceProvider.php
+index 4c396a9..1fbf102 100644
+--- a/release/src/ServiceProvider.php
++++ b/orig/src/ServiceProvider.php
+@@ -9,50 +9,8 @@ use InvalidArgumentException;
+ 
+ final class ServiceProvider extends Provider
+ {
+-    public function register(): void
+-    {
+-        $this->mergeConfigFrom(__DIR__.'/../config/id-queue.php', 'id-queue');
+-    }
+-
+-    public static function validateTransport($transport): void
+-    {
+-        if ($transport->isCluster()) {
+-            throw new InvalidArgumentException('ID queues currently support standalone Redis only.');
+-        }
+-
+-        $client = $transport->client();
+-        if ($client instanceof \Redis && (
+-            $client->getOption(\Redis::OPT_SERIALIZER) !== \Redis::SERIALIZER_NONE
+-            || (defined('Redis::OPT_COMPRESSION') && $client->getOption(\Redis::OPT_COMPRESSION) !== \Redis::COMPRESSION_NONE)
+-        )) {
+-            throw new InvalidArgumentException('Use a Redis connection without client compression or serialization. Set the queue codec instead.');
+-        }
+-    }
+-
+     public function boot(QueueManager $queues): void
+     {
+-        if (! in_array(config('id-queue.dashboard'), [false, true, 'read'], true)) {
+-            throw new InvalidArgumentException('ID_QUEUE_DASHBOARD must be false, read or true.');
+-        }
+-
+-        if (config('id-queue.dashboard') && class_exists(\Laravel\Horizon\Repositories\RedisJobRepository::class)) {
+-            $this->app->bind(\Laravel\Horizon\Listeners\MarshalFailedEvent::class, HorizonFailure::class);
+-            if (config('id-queue.dashboard') === true) {
+-                $this->app->bind(\Laravel\Horizon\Listeners\UpdateJobMetrics::class, HorizonMetrics::class);
+-                $this->app->extend(\Laravel\Horizon\Contracts\TagRepository::class, function ($tags) {
+-                    return $tags::class === \Laravel\Horizon\Repositories\RedisTagRepository::class
+-                        ? new HorizonTags($tags->redis)
+-                        : $tags;
+-                });
+-            }
+-
+-            $this->app->singleton(\Laravel\Horizon\Contracts\JobRepository::class, function ($app) {
+-                self::validateTransport($app['redis']->connection('horizon'));
+-
+-                return new DashboardRepository($app['redis']);
+-            });
+-        }
+-
+         foreach (['redis-id', 'horizon-id'] as $driver) {
+             $queues->addConnector($driver, fn () => new class implements ConnectorInterface {
+                 public function connect(array $config)
+@@ -62,7 +20,17 @@ final class ServiceProvider extends Provider
+                     }
+ 
+                     $transport = app('redis')->connection($config['connection'] ?? 'default');
+-                    ServiceProvider::validateTransport($transport);
++                    if ($transport->isCluster()) {
++                        throw new InvalidArgumentException('ID queues currently support standalone Redis only.');
++                    }
++
++                    $client = $transport->client();
++                    if ($client instanceof \Redis && (
++                        $client->getOption(\Redis::OPT_SERIALIZER) !== \Redis::SERIALIZER_NONE
++                        || (defined('Redis::OPT_COMPRESSION') && $client->getOption(\Redis::OPT_COMPRESSION) !== \Redis::COMPRESSION_NONE)
++                    )) {
++                        throw new InvalidArgumentException('Use a Redis connection without client compression or serialization. Set the queue codec instead.');
++                    }
+ 
+                     $queue = new IdQueue(
+                         app('redis'), $config['queue'] ?? 'default', $config['connection'] ?? 'default',
+diff --git a/release/src/Store.php b/orig/src/Store.php
+index dd7afb5..353f1c6 100644
+--- a/release/src/Store.php
++++ b/orig/src/Store.php
+@@ -19,25 +19,43 @@ final class Store
+     {
+     }
+ 
++    /**
++     * Send only the script digest on warmed connections. A definite NOSCRIPT
++     * means nothing ran. Never replay an ambiguous write after a network error.
++     */
+     private function run(string $script, int $keys, mixed ...$args): mixed
+     {
+-        return Script::run($this->redis, $script, $keys, ...$args);
+-    }
++        $client = $this->redis->client();
+ 
+-    /** A missing decoder is a worker fault. Return the intact job without counting an attempt. */
+-    public function defer(string $id, string $token, int $availableAt): bool
+-    {
+-        return (bool) $this->run(<<<'LUA'
+-if redis.call('hget', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
+-if redis.call('zrem', KEYS[2], ARGV[1]) == 0 then return 0 end
+-redis.call('hdel', KEYS[1], ARGV[1])
+-redis.call('hincrby', KEYS[4], ARGV[1], -1)
+-redis.call('zadd', KEYS[3], ARGV[3], ARGV[1])
+-return 1
+-LUA, 4, $this->base.':leases', $this->base.':reserved', $this->base.':delayed',
+-            $this->base.':attempts', $id, $token, $availableAt);
+-    }
++        if (! $client instanceof \Redis) {
++            return $this->redis->eval($script, $keys, ...$args);
++        }
++
++        $client->clearLastError();
++        try {
++            $result = $client->evalSha(sha1($script), $args, $keys);
++            $error = $client->getLastError();
++
++            if (! $error) {
++                return $result;
++            }
++            if (! str_starts_with($error, 'NOSCRIPT')) {
++                throw new RuntimeException($error);
++            }
++        } catch (\RedisException $e) {
++            if (! str_starts_with($e->getMessage(), 'NOSCRIPT')) {
++                throw $e;
++            }
++        }
++
++        $client->clearLastError();
++        $result = $this->redis->eval($script, $keys, ...$args);
++        if ($error = $client->getLastError()) {
++            throw new RuntimeException($error);
++        }
+ 
++        return $result;
++    }
+ 
+     public function push(string $id, string $body, int $attempts, ?int $availableAt): void
+     {

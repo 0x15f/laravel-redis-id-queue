@@ -1,0 +1,7 @@
+PASS predis redis-id-none
+PASS predis redis-id-zstd
+PASS predis redis-id-lz4
+PASS predis horizon-id-none
+PASS predis horizon-id-zstd
+PASS predis horizon-id-lz4
+PASS 686 checks

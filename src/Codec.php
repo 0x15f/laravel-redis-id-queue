@@ -1,0 +1,186 @@
+<?php
+
+namespace IdQueue;
+
+use InvalidArgumentException;
+use LengthException;
+use Redis;
+use RedisException;
+use RuntimeException;
+use UnexpectedValueException;
+
+final class Codec
+{
+    // Magic + version, codec byte, big-endian raw size and CRC32 of raw bytes.
+    private const MAGIC = "IQ\x01";
+    private const HEADER = 12;
+    private const CODECS = ['none', 'zstd', 'lz4'];
+    private const LIMIT = 32 * 1024 * 1024;
+    private const DEPTH = 64;
+
+    private ?Redis $zstd = null;
+
+    public function __construct(
+        private readonly string $codec = 'zstd',
+        private readonly int $threshold = 1024,
+    ) {
+        if (! in_array($codec, self::CODECS, true) || $threshold < 0) {
+            throw new InvalidArgumentException('Invalid queue codec or threshold.');
+        }
+    }
+
+    public function encode(array $payload): string
+    {
+        self::validate($payload);
+        $raw = serialize($payload);
+        $size = strlen($raw);
+
+        if ($size > self::LIMIT) {
+            throw new LengthException('Queue payload exceeds 32 MiB.');
+        }
+
+        $body = $raw;
+        $id = 0;
+        $encrypted = ($payload['job'] ?? null) === 'Illuminate\Queue\CallQueuedHandler@call'
+            && ! str_starts_with($payload['data']['command'] ?? '', 'O:');
+
+        if ($size >= $this->threshold && ! $encrypted && $this->codec !== 'none') {
+            $packed = $this->codec === 'zstd'
+                ? $this->zstd()->_compress($raw)
+                : $this->lz4Compress($raw);
+
+            if ((self::HEADER + strlen($packed)) * 100 <= $size * 95) {
+                $body = $packed;
+                $id = array_search($this->codec, self::CODECS, true);
+            }
+        }
+
+        return self::MAGIC.chr($id).pack('NN', $size, crc32($raw)).$body;
+    }
+
+    public static function compression(string $body): string
+    {
+        if (strlen($body) <= self::HEADER || ! str_starts_with($body, self::MAGIC)) {
+            throw new UnexpectedValueException('Invalid queue frame or version.');
+        }
+
+        return self::CODECS[ord($body[3])] ?? throw new UnexpectedValueException('Unknown queue codec.');
+    }
+
+    public function decode(string $bytes): array
+    {
+        $codec = self::compression($bytes);
+        ['size' => $size, 'crc' => $crc] = unpack('Nsize/Ncrc', $bytes, 4);
+
+        if ($size < 1 || $size > self::LIMIT || strlen($bytes) > self::HEADER + $size) {
+            throw new LengthException('Invalid queue frame length.');
+        }
+
+        $body = substr($bytes, self::HEADER);
+        $raw = match ($codec) {
+            'zstd' => $this->zstdDecompress($body, $size),
+            'lz4' => $this->lz4Decompress($body, $size),
+            'none' => $body,
+        };
+
+        if (strlen($raw) !== $size || crc32($raw) !== $crc) {
+            throw new UnexpectedValueException('Queue frame failed integrity check.');
+        }
+
+        // The serialized job command stays opaque until Laravel handles it.
+        $payload = @unserialize($raw, ['allowed_classes' => false, 'max_depth' => self::DEPTH]);
+
+        if (! is_array($payload)) {
+            throw new UnexpectedValueException('Invalid serialized queue payload.');
+        }
+
+        self::validate($payload);
+
+        return $payload;
+    }
+
+    private static function validate(array $data, int $depth = 1): void
+    {
+        if ($depth > self::DEPTH) {
+            throw new LengthException('Queue payload nesting exceeds the limit.');
+        }
+
+        foreach ($data as $value) {
+            if (is_array($value)) {
+                self::validate($value, $depth + 1);
+            } elseif (! is_scalar($value) && $value !== null) {
+                throw new UnexpectedValueException('Queue metadata must contain only arrays, scalars and null.');
+            }
+        }
+    }
+
+    private function zstd(): Redis
+    {
+        if ($this->zstd === null) {
+            if (! defined('Redis::COMPRESSION_ZSTD') || ! method_exists(Redis::class, '_compress')
+                || ! method_exists(Redis::class, '_uncompress')) {
+                throw new RuntimeException('Zstd requires PhpRedis with Zstd support.');
+            }
+
+            // This isolated codec never connects to a server or changes the transport.
+            $helper = new Redis;
+
+            if (! $helper->setOption(Redis::OPT_COMPRESSION, Redis::COMPRESSION_ZSTD)
+                || ! $helper->setOption(Redis::OPT_COMPRESSION_LEVEL, 3)) {
+                throw new RuntimeException('Could not configure PhpRedis Zstd.');
+            }
+
+            $this->zstd = $helper;
+        }
+
+        return $this->zstd;
+    }
+
+    private function zstdDecompress(string $body, int $size): string
+    {
+        // PhpRedis allocates from the Zstd frame size. Accept only the known-size
+        // frames our one-shot compressor emits, without dictionaries or checksums.
+        if (strlen($body) < 10 || ! str_starts_with($body, "\x28\xb5\x2f\xfd")) {
+            throw new UnexpectedValueException('Invalid Zstd frame.');
+        }
+
+        $declared = match (ord($body[4])) {
+            0x20 => ord($body[5]),
+            0x60 => unpack('v', $body, 5)[1] + 256,
+            0xa0 => unpack('V', $body, 5)[1],
+            0x80 => unpack('V', $body, 6)[1],
+            default => null,
+        };
+
+        if ($declared !== $size) {
+            throw new UnexpectedValueException('Invalid Zstd content size.');
+        }
+
+        // A worker configuration failure must not mark a valid job as corrupt.
+        $helper = $this->zstd();
+
+        try {
+            return $helper->_uncompress($body);
+        } catch (RedisException $e) {
+            throw new UnexpectedValueException('Invalid Zstd payload.', 0, $e);
+        }
+    }
+
+    private function lz4Compress(string $raw): string
+    {
+        if (! function_exists('lz4_compress_raw')) {
+            throw new RuntimeException('LZ4 requires the PHP LZ4 extension with raw block support.');
+        }
+
+        return lz4_compress_raw($raw) ?: throw new RuntimeException('LZ4 compression failed.');
+    }
+
+    private function lz4Decompress(string $body, int $size): string
+    {
+        if (! function_exists('lz4_uncompress_raw')) {
+            throw new RuntimeException('LZ4 requires the PHP LZ4 extension with raw block support.');
+        }
+
+        return @lz4_uncompress_raw($body, $size) ?: throw new UnexpectedValueException('Invalid LZ4 payload.');
+    }
+}

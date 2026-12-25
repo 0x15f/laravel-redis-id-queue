@@ -1,0 +1,118 @@
+# Testing 0x15f/laravel-redis-id-queue
+
+Run the commands from the repository root in one Bash session. The [recorded results](BENCHMARK.md) can be rebuilt offline with Python 3.10+ and its standard library. A fresh run also needs PHP, Testbench and isolated Redis instances.
+
+## Rebuild the supplied results
+
+This function writes the CSVs, an offline explorer and the Markdown report in a scratch directory. The original files stay intact.
+
+```bash
+set -eu
+repo=$(pwd -P)
+work=$(mktemp -d)
+echo "$work"
+
+build_queue_report() (
+    cd "$1"
+    python3 "$repo/benchmarks/summary.py" results/dashboard.jsonl results/dashboard.csv
+    python3 "$repo/benchmarks/summary.py" results/dashboard-focus.jsonl results/dashboard-focus.csv
+    python3 "$repo/benchmarks/explore.py" results/dashboard.jsonl results/explore.html
+    python3 "$repo/benchmarks/report.py"
+)
+
+mkdir -p "$work/replay/results"
+cp results/dashboard.jsonl results/dashboard-focus.jsonl "$work/replay/results/"
+build_queue_report "$work/replay"
+```
+
+Each JSONL row is one batch. CSV rows group repeated runs and report medians. The explorer uses the main matrix. The report uses both datasets and checks their dimensions. Review the narrative and cross-zone examples before publishing a new run. They refer to the original measurements.
+
+## Prepare the test app
+
+The recorded environment used Linux, PHP 8.4.29, PhpRedis 6.3.0 with Zstd 1.5.5, ext-lz4 0.8.2 with liblz4 1.9.4, and standalone Redis 8.12.2. Enable pcntl, POSIX, PDO SQLite and the PHP extensions required by Composer. Both Redis clients need the PhpRedis Zstd helpers and raw LZ4 functions for the full suite. Install Git, Composer, GNU patch, redis-server and redis-cli.
+
+The lock file belongs to the Horizon v5.52.0 checkout. It pins Laravel Framework 13.48.0, Testbench 11.5.1 and Predis 3.8.2. The harness registers this package directly against unmodified Horizon and framework sources.
+
+```bash
+unset REDIS_URL REDIS_CLUSTER_HOSTS_AND_PORTS REDIS_PASSWORD REDIS_USERNAME ID_QUEUE_DASHBOARD
+export REDIS_CLIENT=phpredis REDIS_HOST=127.0.0.1 REDIS_DB=0 QUEUE_CONNECTION=redis CACHE_STORE=array
+export REDIS_PORT=16382
+stock="$work/stock"
+git clone --depth 1 --branch v5.52.0 https://github.com/laravel/horizon.git "$stock"
+cp benchmarks/composer.lock "$stock/composer.lock"
+COMPOSER_ROOT_VERSION=5.52.0 composer --working-dir="$stock" install --prefer-dist --no-interaction
+```
+
+**Use a disposable machine with all four ports free.** The benchmark runs `FLUSHDB SYNC` repeatedly on database 0. The concurrency test issues `SCRIPT FLUSH` on a separate server. Keep all other clients off these instances. The setup verifies the Redis process ID on each port before proceeding.
+
+```bash
+for port in 16381 16382 16384 16389
+do
+    mkdir "$work/$port"
+    redis-server --bind 127.0.0.1 --port "$port" --dir "$work/$port" \
+        --save "" --appendonly no --maxmemory 1200mb --maxmemory-policy noeviction \
+        --daemonize no >"$work/$port/redis.log" 2>&1 &
+    pid=$!
+    sleep 1
+    redis-cli -h 127.0.0.1 -p "$port" INFO server | tr -d '\r' | grep -Fx "process_id:$pid"
+    echo "$pid" >"$work/$port/pid"
+done
+```
+
+## Run the package checks
+
+```bash
+BENCH_DISPOSABLE_REDIS_PORT=16384 bash scripts/test.sh "$stock"
+php benchmarks/validate.php
+```
+
+[The test script](scripts/test.sh) runs integration and dashboard checks with both clients on port 16382 and the concurrency test on 16384. The separate meter validation uses 16389. To rerun only one integration case, use `REDIS_CLIENT=predis php tests/dashboard.php "$stock"` with `REDIS_PORT=16382`.
+
+The `php -n` tests assume Redis and LZ4 are dynamically loaded extensions. See [checks](checks/) for the recorded outcomes.
+
+- 44 codec checks passed, including size and corruption checks. Both drivers deferred a job for 60 seconds when the LZ4 decoder was unavailable, preserving its ID, payload and attempt count.
+- Each client passed 686 integration checks and 358 dashboard checks. Coverage includes delayed and expired jobs, release, retry links, stale events, missing dashboard records, monitored and silenced jobs, and mixed JSON and binary reads.
+- Both drivers passed SQLite rollback, commit, Bus routing and worker checks. The transport rejected the two tested PhpRedis serializer and compression settings.
+- Four concurrent consumers completed 400 unique jobs with 100 releases. Script cache recovery and lease checks passed. No queue keys remained.
+- The meter matched known Redis protocol byte counts for idle intervals, PING, pipelined commands and binary SET/GET through 1 MiB.
+- The two additional Horizon PHPUnit logs record selected regression runs of 62 tests and 10 tests. The commands above cover the standalone package harness. They do not run Horizon's full test suite.
+
+## Collect fresh measurements
+
+Create the earlier driver in a separate scratch tree. The patch uses the current `src` directory as input. Apply it only inside the copy.
+
+```bash
+export ID_QUEUE_PRIOR="$work/previous"
+mkdir "$ID_QUEUE_PRIOR"
+cp -R src "$ID_QUEUE_PRIOR/src"
+(cd "$ID_QUEUE_PRIOR" && patch -p2 < "$repo/benchmarks/previous.patch")
+
+export REDIS_PORT=16381 BENCH_DISPOSABLE_REDIS_PORT=16381
+for variant in stock prior none zstd lz4
+do
+    BENCH_TAGS=0 php -d memory_limit=512M benchmarks/horizon.php "$stock" 16381 "$variant" catalog 65536 10 1
+done
+
+mkdir -p "$work/fresh/results"
+python3 benchmarks/horizon_matrix.py "$stock" "$work/fresh/results/dashboard.jsonl"
+python3 benchmarks/horizon_matrix.py "$stock" "$work/fresh/results/dashboard-focus.jsonl" --focus
+build_queue_report "$work/fresh"
+```
+
+Each smoke command emits one JSON record. The matrix runner requires fresh output paths. The main set has 360 batches and 30,090 measured jobs. The 64 KiB confirmation set has 50 batches and 12,000 measured jobs. The five variants compare stock Horizon, the previous Zstd driver with stock dashboard storage, and the current binary dashboard with no compression, Zstd or LZ4.
+
+The worker checks FIFO order and job data. The dashboard phase reads every completed record once in pages of 25 and verifies its serialized command. Fixtures, compression checks and five warmup jobs are outside measured intervals. Input sizes describe one string property. Redis protocol counters exclude TCP, TLS and replication. Loopback measurements omit production business logic, browser traffic, supervisor polling, cross-zone latency and concurrent saturation. The concurrency check tests correctness only. Failover and persistence recovery remain untested.
+
+After collecting the results, stop only the processes started above.
+
+```bash
+for port in 16381 16382 16384 16389
+do
+    pid=$(cat "$work/$port/pid")
+    if redis-cli -h 127.0.0.1 -p "$port" INFO server | tr -d '\r' | grep -Fxq "process_id:$pid"
+    then
+        kill -TERM "$pid"
+    fi
+done
+```
+

@@ -1,0 +1,4 @@
+PASS redis-id SQLite rollback, commit, Bus routing and worker
+PASS horizon-id SQLite rollback, commit, Bus routing and worker
+PASS rejected PhpRedis serializer
+PASS rejected PhpRedis compression

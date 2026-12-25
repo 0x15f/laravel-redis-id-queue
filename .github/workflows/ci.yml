@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
+        with:
+          php-version: '8.4'
+          extensions: redis, lz4, pdo_sqlite, pcntl, posix, mbstring, dom, xml
+          tools: composer:v2
+          coverage: none
+      - run: composer validate --strict
+      - name: Check out Laravel Horizon v5.52.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: laravel/horizon
+          ref: 8ea23ed9a48a0c08962314761dbd91cdd57fee7e
+          path: .horizon
+          persist-credentials: false
+      - name: Install locked Horizon and Testbench dependencies
+        run: |
+          cp benchmarks/composer.lock .horizon/composer.lock
+          composer install --working-dir=.horizon --no-interaction --prefer-dist --no-progress
+      - name: Start two disposable Redis instances
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y redis-server
+          for port in 16382 16384; do
+            dir="$RUNNER_TEMP/redis-$port"
+            mkdir -p "$dir"
+            redis-server --bind 127.0.0.1 --port "$port" --dir "$dir" --pidfile "$dir/redis.pid" \
+              --save '' --appendonly no --daemonize yes
+            timeout 10 bash -c 'until redis-cli -h 127.0.0.1 -p "$1" ping 2>/dev/null | grep -qx PONG; do sleep 0.1; done' _ "$port"
+          done
+      - name: Run queue and dashboard tests
+        env:
+          BENCH_DISPOSABLE_REDIS_PORT: '16384'
+        run: bash scripts/test.sh .horizon

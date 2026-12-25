@@ -1,0 +1,7 @@
+lz4 valid frame and corruption checks passed
+zstd valid frame and corruption checks passed
+lz4 missing codec detected
+zstd valid frame and corruption checks passed
+lz4 missing codec detected
+zstd missing codec detected
+PhpRedis configuration error preserved

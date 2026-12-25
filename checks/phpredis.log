@@ -1,0 +1,7 @@
+PASS phpredis redis-id-none
+PASS phpredis redis-id-zstd
+PASS phpredis redis-id-lz4
+PASS phpredis horizon-id-none
+PASS phpredis horizon-id-zstd
+PASS phpredis horizon-id-lz4
+PASS 686 checks

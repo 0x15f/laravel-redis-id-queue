@@ -1,0 +1,4 @@
+PASS phpredis dashboard zstd
+PASS phpredis dashboard lz4
+PASS phpredis reader-only dashboard
+PASS 358 checks

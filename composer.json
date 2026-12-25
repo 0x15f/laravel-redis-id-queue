@@ -1,0 +1,51 @@
+{
+    "name": "0x15f/laravel-redis-id-queue",
+    "description": "Binary Redis queues for Laravel with token-checked leases, Zstd or LZ4 and optional compact Horizon dashboard storage.",
+    "type": "library",
+    "license": "MIT",
+    "require": {
+        "php": "^8.3",
+        "illuminate/queue": "^13.48",
+        "illuminate/redis": "^13.48",
+        "illuminate/support": "^13.48"
+    },
+    "suggest": {
+        "ext-redis": "Build with Zstd for the default level 3 codec, including with Predis transport.",
+        "ext-lz4": "Provides raw block compression for the optional LZ4 codec.",
+        "laravel/horizon": "Use Horizon 5.52.0 with the optional compact dashboard. Recheck compatibility before upgrading."
+    },
+    "autoload": {
+        "psr-4": {
+            "IdQueue\\": "src/"
+        }
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "IdQueue\\ServiceProvider"
+            ]
+        }
+    },
+    "keywords": [
+        "laravel",
+        "redis",
+        "queue",
+        "horizon",
+        "zstd",
+        "lz4"
+    ],
+    "homepage": "https://github.com/0x15f/laravel-redis-id-queue",
+    "authors": [
+        {
+            "name": "Jake Casto",
+            "homepage": "https://github.com/0x15f"
+        }
+    ],
+    "support": {
+        "issues": "https://github.com/0x15f/laravel-redis-id-queue/issues",
+        "source": "https://github.com/0x15f/laravel-redis-id-queue"
+    },
+    "scripts": {
+        "test": "bash scripts/test.sh"
+    }
+}

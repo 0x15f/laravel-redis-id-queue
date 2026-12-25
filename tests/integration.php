@@ -1,0 +1,318 @@
+<?php
+
+// REDIS_PORT=16382 REDIS_CLIENT=phpredis php integration.php /path/to/horizon
+// Repeat with REDIS_CLIENT=predis. Run against an unmodified Laravel Horizon checkout with Testbench.
+use Illuminate\Contracts\Queue\ShouldBeEncrypted;
+use Illuminate\Events\CallQueuedListener;
+use IdQueue\Codec;
+use Illuminate\Queue\Events\JobProcessed;
+use Illuminate\Support\Carbon;
+use Illuminate\Queue\Events\JobFailed;
+use Illuminate\Queue\Worker;
+use Illuminate\Queue\WorkerOptions;
+use Laravel\Horizon\Jobs\RetryFailedJob;
+
+use function Orchestra\Testbench\container;
+
+function check(bool $ok, string $message): void
+{
+    if (! $ok) {
+        throw new RuntimeException($message);
+    }
+
+    $GLOBALS['checks']++;
+}
+
+$checks = 0;
+check(isset($argv[1]) && is_file($argv[1].'/vendor/autoload.php'), 'Pass the Horizon root path');
+check(getenv('REDIS_PORT') === '16382', 'Use a dedicated disposable Redis on loopback port 16382');
+chdir($argv[1]);
+$loader = require 'vendor/autoload.php';
+$loader->addPsr4('IdQueue\\', __DIR__.'/../src/');
+
+class CompressionProbe
+{
+    public static array $handled = [];
+    public static bool $fail = false;
+
+    public function __construct(private string $text, public ?string $batchId = null)
+    {
+    }
+
+    public function handle(): void
+    {
+        if (self::$fail) {
+            throw new RuntimeException('Intentional integration test failure');
+        }
+
+        self::$handled[] = $this->text;
+    }
+}
+
+class ListenerProbe
+{
+    public function handle(string $text): void
+    {
+        CompressionProbe::$handled[] = $text;
+    }
+}
+
+class EncryptedProbe extends CompressionProbe implements ShouldBeEncrypted
+{
+}
+
+function payload(string $raw): array
+{
+    return json_decode($raw, true, flags: JSON_THROW_ON_ERROR);
+}
+
+function expanded(array $body, string $expected, string $stage): void
+{
+    check(! isset($body['data']['commandCompression']) && $body['data']['command'] === $expected, "$stage command mismatch");
+}
+
+function stored($redis, string $key, string $codec): string
+{
+    $bodies = $redis->hvals("$key:bodies");
+    check(count($bodies) === 1, 'Expected a single binary body');
+    check(Codec::compression($bodies[0]) === $codec, "Expected $codec storage");
+
+    return $bodies[0];
+}
+
+function drained($queue, $redis, string $key): void
+{
+    check($queue->size() === 0 && $queue->reservedSize() === 0 && $queue->delayedSize() === 0, 'Queue did not drain');
+    foreach (['bodies', 'attempts', 'leases'] as $field) {
+        check((int) $redis->hlen("$key:$field") === 0, "Stale $field records after cleanup");
+    }
+    check((int) $redis->llen("$key:notify") === 0, 'Orphaned wakeup');
+}
+
+function dashboard($store, string $id, string $command, string $status): void
+{
+    if ($store) {
+        check($store->hget($id, 'status') === $status, "Horizon job status should be $status");
+        expanded(payload($store->hget($id, 'payload')), $command, "Horizon $status");
+    }
+}
+
+// Never flush the database. Each invocation uses fresh queue and Horizon namespaces.
+$prefix = 'probe_'.bin2hex(random_bytes(8));
+foreach ([
+    'QUEUE_CONNECTION' => 'redis',
+    'CACHE_STORE' => 'array',
+    'REDIS_HOST' => '127.0.0.1',
+    'REDIS_PREFIX' => "$prefix:queue:",
+    'HORIZON_PREFIX' => "$prefix:horizon:",
+    'APP_KEY' => 'base64:'.base64_encode(random_bytes(32)),
+] as $key => $value) {
+    $_SERVER[$key] = $_ENV[$key] = $value;
+}
+
+$app = container()->createApplication();
+$app->register(\IdQueue\ServiceProvider::class);
+set_exception_handler(static function (Throwable $e): never {
+    fwrite(STDERR, $e.PHP_EOL);
+    exit(1);
+});
+foreach (['default', 'horizon'] as $name) {
+    $config = config("database.redis.$name");
+    check($config['host'] === '127.0.0.1' && (int) $config['port'] === 16382 && empty($config['url']), 'Unsafe Redis target');
+}
+check(config('database.redis.options.prefix') === "$prefix:queue:" &&
+    config('database.redis.horizon.options.prefix') === "$prefix:horizon:", 'Missing isolated prefixes');
+
+$client = config('database.redis.client');
+$manager = app('queue');
+$redis = app('redis')->connection('default');
+$dashboard = app('redis')->connection('horizon');
+
+$failures = [];
+$app['events']->listen(JobFailed::class, function (JobFailed $event) use (&$failures) {
+    $failures[] = $event;
+});
+
+$processed = [];
+$app['events']->listen(JobProcessed::class, function (JobProcessed $event) use (&$processed) {
+    $processed[] = $event->job->getJobId();
+});
+$worker = app('queue.worker');
+$workerOptions = new WorkerOptions(sleep: 0, maxTries: 1);
+
+foreach (['redis-id', 'horizon-id'] as $driver) {
+    foreach (['none', 'zstd', 'lz4'] as $codec) {
+        $name = "$driver-$codec";
+        config(["queue.connections.$name" => [
+            'driver' => $driver,
+            'queue' => $name,
+            'connection' => 'default',
+            'retry_after' => 90,
+            'codec' => $codec,
+            'threshold' => 1024,
+        ]]);
+        $queue = $manager->connection($name);
+        $store = $driver === 'horizon-id' ? $dashboard : null;
+        $key = $queue->getQueue(null);
+        $text = str_repeat("SKU 124 / café — \0\"quoted\"\n", 320);
+        $probe = new CompressionProbe($text, 'batch-123');
+        $command = serialize($probe);
+        $small = new CompressionProbe('tiny');
+        $id = $queue->push($probe);
+        $wire = stored($redis, $key, $codec);
+        check($codec === 'none' || strlen($wire) < strlen($command), 'Expected compact storage');
+        check(strlen($redis->lindex($key, 0)) < 256, 'Ready list contains a full job');
+        $pending = $queue->pendingJobs()->sole();
+        expanded($pending->payload, $command, 'pending inspection');
+        check($pending->attempts === 0 && $pending->payload['data']['batchId'] === 'batch-123', 'Missing metadata');
+        dashboard($store, $id, $command, 'pending');
+
+        $job = $queue->pop();
+        check($job->attempts() === 1 && $job->getJobId() === $id, 'Incorrect first reservation');
+        expanded(payload($job->getRawBody()), $command, 'original');
+        expanded(payload($job->getReservedJob()), $command, 'reserved');
+        check(payload($job->getReservedJob())['attempts'] === 1, 'Missing attempt increment');
+        $reserved = $queue->reservedJobs()->sole();
+        expanded($reserved->payload, $command, 'reserved inspection');
+        check($reserved->attempts === 1, 'Wrong reserved attempts');
+        dashboard($store, $id, $command, 'reserved');
+
+        $job->release(0);
+        check($queue->reservedSize() === 0 && $queue->delayedSize() === 1, 'Release left a stale reservation');
+        check(stored($redis, $key, $codec) === $wire, 'Release rewrote the body');
+        $released = $queue->delayedJobs()->sole();
+        expanded($released->payload, $command, 'released inspection');
+        check($released->attempts === 1, 'Release reset attempts');
+        dashboard($store, $id, $command, 'pending');
+        $job = $queue->pop();
+        check($job->attempts() === 2, 'Incorrect second reservation');
+        $job->fire();
+        check(CompressionProbe::$handled === [$text], 'Released job failed to execute');
+        dashboard($store, $id, $command, 'completed');
+        drained($queue, $redis, $key);
+
+        $laterId = $queue->later(60, $probe);
+        stored($redis, $key, $codec);
+        check($queue->pop() === null, 'Delayed job popped early');
+        expanded($queue->delayedJobs()->sole()->payload, $command, 'delayed inspection');
+        Carbon::setTestNow(Carbon::now()->addSeconds(61));
+        try {
+            $processed = [];
+            $worker->runNextJob($name, $name, $workerOptions);
+            check($processed === [$laterId] && CompressionProbe::$handled === [$text, $text], 'Delayed worker failed');
+            dashboard($store, $laterId, $command, 'completed');
+        } finally {
+            Carbon::setTestNow();
+        }
+        drained($queue, $redis, $key);
+
+        $leaseId = $queue->push($probe);
+        $stale = $queue->pop();
+        Carbon::setTestNow(Carbon::now()->addSeconds(91));
+        try {
+            $live = $queue->pop();
+            check($live && $live->getJobId() === $leaseId && $live->attempts() === 2, 'Expired lease did not migrate');
+            $stale->release(0);
+            check($queue->delayedSize() === 0 && $queue->reservedSize() === 1, 'Late release displaced current lease');
+            $stale->delete();
+            check($queue->reservedSize() === 1 && $queue->reservedJobs()->sole()->attempts === 2, 'Late acknowledgment deleted current lease');
+            stored($redis, $key, $codec);
+            dashboard($store, $leaseId, $command, 'reserved');
+            $live->delete();
+        } finally {
+            Carbon::setTestNow();
+        }
+        drained($queue, $redis, $key);
+
+        $queue->push(new EncryptedProbe($text));
+        stored($redis, $key, 'none');
+        $job = $queue->pop();
+        $encrypted = $job->payload()['data'];
+        check(! isset($encrypted['commandCompression']) && ! str_starts_with($encrypted['command'], 'O:'), 'Expected ciphertext');
+        $job->fire();
+        check(CompressionProbe::$handled === [$text, $text, $text], 'Encrypted job failed');
+        drained($queue, $redis, $key);
+
+        CompressionProbe::$handled = [];
+        $listener = new CallQueuedListener(ListenerProbe::class, 'handle', [$text]);
+        $queue->bulk([$probe, $small, $listener]);
+        check($queue->pendingSize() === 3 && (int) $redis->hlen("$key:bodies") === 3, 'Bulk enqueue lost jobs');
+        foreach ([$probe, $small, $listener] as $expected) {
+            $job = $queue->pop();
+            expanded($job->payload(), serialize($expected), 'bulk');
+            $job->fire();
+        }
+        check(CompressionProbe::$handled === [$text, 'tiny', $text], 'Bulk dispatch order or data mismatch');
+        drained($queue, $redis, $key);
+
+        $failures = [];
+        $failedId = $queue->push($probe);
+        CompressionProbe::$fail = true;
+        Worker::$reportJobExceptions = false;
+        try {
+            $worker->runNextJob($name, $name, $workerOptions);
+        } finally {
+            Worker::$reportJobExceptions = true;
+            CompressionProbe::$fail = false;
+        }
+        check(count($failures) === 1 && $failures[0]->job->getJobId() === $failedId, 'Missing worker failure');
+        check($failures[0]->exception->getMessage() === 'Intentional integration test failure', 'Unexpected exception');
+        check($failures[0]->job->hasFailed() && $failures[0]->job->isDeleted(), 'Failed job not removed');
+        $failedBody = $failures[0]->job->getRawBody();
+        expanded(payload($failedBody), $command, 'failure event');
+        dashboard($store, $failedId, $command, 'failed');
+        drained($queue, $redis, $key);
+        if ($store) {
+            $app->call([new RetryFailedJob($failedId), 'handle']);
+        } else {
+            $queue->pushRaw($failedBody);
+        }
+        stored($redis, $key, $codec);
+        $job = $queue->pop();
+        check($job->attempts() === 1, 'Retry retained attempts');
+        if ($store) {
+            check($job->payload()['retry_of'] === $failedId, 'Missing Horizon retry relationship');
+        }
+        expanded($job->payload(), $command, 'retry');
+        $job->fire();
+        dashboard($store, $job->getJobId(), $command, 'completed');
+        check(CompressionProbe::$handled === [$text, 'tiny', $text, $text], 'Retried job failed');
+        drained($queue, $redis, $key);
+
+        $queue->push($probe);
+        $member = $redis->lindex($key, 0);
+        $damaged = "\0invalid frame";
+        $redis->hset("$key:bodies", $member, $damaged);
+        $healthyId = $queue->push($small);
+        try {
+            $queue->pop();
+            throw new RuntimeException('Damaged queue body accepted');
+        } catch (UnexpectedValueException $e) {
+            check(str_contains($e->getMessage(), 'Invalid queue frame'), 'Unexpected frame error');
+        }
+        check($redis->hget("$key:quarantine", $member) === $damaged, 'Damaged bytes not quarantined');
+        check($queue->reservedSize() === 0 && $queue->pendingSize() === 1, 'Quarantine blocked healthy jobs');
+        $healthy = $queue->pop();
+        check($healthy->getJobId() === $healthyId, 'Lost next job after damaged frame');
+        $healthy->delete();
+        drained($queue, $redis, $key);
+
+        $queue->push($small);
+        stored($redis, $key, 'none');
+        $queue->later(60, $probe);
+        $queue->push($probe);
+        $queue->pop();
+        check($queue->totalSize() === 3, 'Total queue count mismatch');
+        check($queue->totalPendingSize() === 1, 'Total pending count mismatch');
+        check($queue->totalDelayedSize() === 1, 'Total delayed count mismatch');
+        check($queue->totalReservedSize() === 1, 'Total reserved count mismatch');
+        check($queue->clear() === 3, 'Clear count mismatch');
+        check($redis->hget("$key:quarantine", $member) === $damaged, 'Clear erased quarantine');
+        $redis->hdel("$key:quarantine", $member);
+        drained($queue, $redis, $key);
+        CompressionProbe::$handled = [];
+        echo "PASS $client $name\n";
+    }
+}
+
+echo "PASS $checks checks\n";

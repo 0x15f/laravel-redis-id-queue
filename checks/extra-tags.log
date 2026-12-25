@@ -1,0 +1,10 @@
+PHPUnit 13.4.8 by Sebastian Bergmann and contributors.
+
+Runtime:       PHP 8.4.29
+Configuration: /tmp/verify/phpunit.xml.dist
+
+..........                                                        10 / 10 (100%)
+
+Time: 00:00.175, Memory: 42.50 MB
+
+OK (10 tests, 17 assertions)

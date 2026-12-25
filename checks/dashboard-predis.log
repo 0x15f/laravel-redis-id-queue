@@ -1,0 +1,4 @@
+PASS predis dashboard zstd
+PASS predis dashboard lz4
+PASS predis reader-only dashboard
+PASS 358 checks

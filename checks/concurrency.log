@@ -1,0 +1,2 @@
+SCRIPT FLUSH recovery and stale lease checks passed
+400 unique completions, 100 releases, 4 consumers (102, 94, 104, 100), no remaining queue keys

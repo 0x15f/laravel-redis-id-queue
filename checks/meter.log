@@ -1,0 +1,14 @@
+idle {"in_bytes":0,"out_bytes":0,"total_bytes":0,"commands":0,"cpu_user_us":233,"cpu_sys_us":0,"cpu_us":233,"memory_before_bytes":3284728,"memory_after_bytes":3284728,"memory_delta_bytes":0,"peak_bytes":4595800}
+ping {"in_bytes":14,"out_bytes":7,"total_bytes":21,"commands":1,"cpu_user_us":0,"cpu_sys_us":1104,"cpu_us":1104,"memory_before_bytes":3284728,"memory_after_bytes":3284728,"memory_delta_bytes":0,"peak_bytes":4595800}
+set/get 0 {"in_bytes":54,"out_bytes":11,"total_bytes":65,"commands":2,"cpu_user_us":0,"cpu_sys_us":169,"cpu_us":169,"memory_before_bytes":3284728,"memory_after_bytes":3284728,"memory_delta_bytes":0,"peak_bytes":4595800}
+set/get 1 {"in_bytes":55,"out_bytes":12,"total_bytes":67,"commands":2,"cpu_user_us":27,"cpu_sys_us":74,"cpu_us":101,"memory_before_bytes":3284728,"memory_after_bytes":3284728,"memory_delta_bytes":0,"peak_bytes":4595800}
+set/get 9 {"in_bytes":63,"out_bytes":20,"total_bytes":83,"commands":2,"cpu_user_us":29,"cpu_sys_us":47,"cpu_us":76,"memory_before_bytes":3284728,"memory_after_bytes":3284728,"memory_delta_bytes":0,"peak_bytes":4595800}
+set/get 10 {"in_bytes":67,"out_bytes":22,"total_bytes":89,"commands":2,"cpu_user_us":72,"cpu_sys_us":0,"cpu_us":72,"memory_before_bytes":3284728,"memory_after_bytes":3284728,"memory_delta_bytes":0,"peak_bytes":4595800}
+set/get 127 {"in_bytes":187,"out_bytes":140,"total_bytes":327,"commands":2,"cpu_user_us":73,"cpu_sys_us":0,"cpu_us":73,"memory_before_bytes":3284728,"memory_after_bytes":3284728,"memory_delta_bytes":0,"peak_bytes":4595800}
+set/get 1024 {"in_bytes":1087,"out_bytes":1038,"total_bytes":2125,"commands":2,"cpu_user_us":72,"cpu_sys_us":0,"cpu_us":72,"memory_before_bytes":3284728,"memory_after_bytes":3284728,"memory_delta_bytes":0,"peak_bytes":4595800}
+set/get 16384 {"in_bytes":16450,"out_bytes":16399,"total_bytes":32849,"commands":2,"cpu_user_us":119,"cpu_sys_us":0,"cpu_us":119,"memory_before_bytes":3284728,"memory_after_bytes":3284728,"memory_delta_bytes":0,"peak_bytes":4595800}
+set/get 262144 {"in_bytes":262215,"out_bytes":262160,"total_bytes":524375,"commands":2,"cpu_user_us":458,"cpu_sys_us":0,"cpu_us":458,"memory_before_bytes":3284728,"memory_after_bytes":3612408,"memory_delta_bytes":327680,"peak_bytes":4595800}
+set/get 1048576 {"in_bytes":1048650,"out_bytes":1048593,"total_bytes":2097243,"commands":2,"cpu_user_us":697,"cpu_sys_us":2649,"cpu_us":3346,"memory_before_bytes":3612408,"memory_after_bytes":4595448,"memory_delta_bytes":983040,"peak_bytes":5904424}
+pipeline {"in_bytes":28672,"out_bytes":14336,"total_bytes":43008,"commands":2048,"cpu_user_us":1083,"cpu_sys_us":673,"cpu_us":1756,"memory_before_bytes":4595448,"memory_after_bytes":4595448,"memory_delta_bytes":0,"peak_bytes":5904424}
+idle after {"in_bytes":0,"out_bytes":0,"total_bytes":0,"commands":0,"cpu_user_us":242,"cpu_sys_us":0,"cpu_us":242,"memory_before_bytes":4595448,"memory_after_bytes":4595448,"memory_delta_bytes":0,"peak_bytes":5904424}
+Nonconsecutive snapshots rejected.
