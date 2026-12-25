@@ -1,0 +1,158 @@
+<?php
+
+declare(strict_types=1);
+
+use IdQueue\DashboardPayload;
+use IdQueue\EventJson;
+use Illuminate\Contracts\Queue\ShouldBeEncrypted;
+use Laravel\Horizon\Events\JobDeleted;
+use Laravel\Horizon\Events\JobPending;
+use Laravel\Horizon\Events\JobPushed;
+use Laravel\Horizon\Events\JobReleased;
+use Laravel\Horizon\Events\JobReserved;
+use Laravel\Horizon\Events\JobsMigrated;
+use Laravel\Horizon\JobPayload;
+
+use function Orchestra\Testbench\container;
+
+function verify(bool $ok, string $message): void
+{
+    if (! $ok) {
+        throw new RuntimeException($message);
+    }
+}
+
+verify(getenv('REDIS_PORT') === '16382' && isset($argv[1]), 'Use the disposable Redis fixture');
+chdir($argv[1]);
+$loader = require 'vendor/autoload.php';
+$loader->addPsr4('IdQueue\\', __DIR__.'/../src/');
+
+class EventProbe
+{
+    public static int $handled = 0;
+
+    public function __construct(public string $text) {}
+
+    public function tags(): array
+    {
+        return ['équipe:42'];
+    }
+
+    public function handle(): void
+    {
+        verify($this->text === sample(), 'Job command changed');
+        self::$handled++;
+    }
+}
+
+final class SecretEventProbe extends EventProbe implements ShouldBeEncrypted {}
+
+function sample(): string
+{
+    return str_repeat("é/\\\"\0\n\u{2028}😀", 2048);
+}
+
+$data = ['data' => ['command' => sample()], 'ratio' => 1.23456789, 'id' => 'event'];
+foreach (['short', sample()."\xff"] as $command) {
+    $changed = $data;
+    $changed['data']['command'] = $command;
+    verify(EventJson::capture($changed) === null, 'Ineligible string was deferred');
+}
+verify(EventJson::capture($data + ['hook' => ['command' => null]]) === null, 'Ambiguous slot accepted');
+$command = sample();
+$changed = $data;
+$changed['data']['command'] = &$command;
+verify(EventJson::capture($changed) === null && $command === sample(), 'Changed referenced command');
+
+if (PHP_VERSION_ID >= 80400) {
+    foreach ([0, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR] as $flags) {
+        $value = json_encode($data, $flags);
+        $snapshot = EventJson::capture($data, $flags);
+        $old = ini_get('serialize_precision');
+        try {
+            ini_set('serialize_precision', '3');
+            $event = $snapshot->dashboard($data, 'redis', 'orders', 'frame', true);
+            verify($event->frame() === 'frame' && $event->rawDispatch && $event->id() === 'event', 'Missing metadata');
+            verify((new ReflectionClass($event))->isUninitializedLazyObject($event), 'Metadata loaded JSON');
+            $event->decoded['data']['command'] = 'changed';
+            verify($event->value === $value, 'Listener changed the original snapshot');
+            $copy = clone $snapshot->pushed($data);
+            verify($copy->value === $value, 'Cloning changed event JSON');
+            $copy->set(['flag' => true]);
+            verify(json_decode($copy->value, true)['flag'], 'Listener cannot set metadata');
+            $fresh = $snapshot->dashboard($data, 'redis', 'orders');
+            verify(unserialize(serialize($fresh))->value === $value, 'Serialization changed snapshot');
+            $fresh = $snapshot->pushed($data);
+            verify(json_decode(json_encode($fresh), true)['value'] === $value, 'JSON serialization changed snapshot');
+            $fresh = $snapshot->pushed($data);
+            $fresh->value = 'listener';
+            verify($fresh->value === 'listener' && $snapshot->value() === $value, 'Mutable listener state leaked');
+        } finally {
+            ini_set('serialize_precision', $old);
+        }
+    }
+} else {
+    verify(EventJson::capture($data) === null, 'PHP 8.3 must use eager JSON');
+}
+
+$prefix = 'events_'.bin2hex(random_bytes(10));
+foreach ([
+    'REDIS_HOST' => '127.0.0.1',
+    'REDIS_PREFIX' => "$prefix:queue:",
+    'HORIZON_PREFIX' => "$prefix:horizon:",
+    'APP_KEY' => 'base64:'.base64_encode(random_bytes(32)),
+    'QUEUE_CONNECTION' => 'redis',
+    'CACHE_STORE' => 'array',
+] as $key => $value) {
+    $_SERVER[$key] = $_ENV[$key] = $value;
+}
+$app = container()->createApplication();
+set_exception_handler(static function (Throwable $e): never {
+    fwrite(STDERR, $e.PHP_EOL);
+    exit(1);
+});
+verify(config('database.redis.default.host') === '127.0.0.1'
+    && (int) config('database.redis.default.port') === 16382
+    && empty(config('database.redis.default.url'))
+    && config('database.redis.options.prefix') === "$prefix:queue:"
+    && config('database.redis.horizon.options.prefix') === "$prefix:horizon:", 'Unsafe Redis target');
+config([
+    'id-queue.dashboard' => true,
+    'queue.connections.probe' => [
+        'driver' => 'horizon-id', 'connection' => 'default', 'queue' => 'probe', 'retry_after' => 60,
+        'pack_encrypted' => true, 'compress_encrypted' => true, 'lazy_events' => true,
+    ],
+]);
+$app->register(\IdQueue\ServiceProvider::class);
+$q = app('queue')->connection('probe');
+$seen = [];
+$app['events']->listen([
+    JobPending::class, JobPushed::class, JobReserved::class, JobDeleted::class, JobReleased::class, JobsMigrated::class,
+], function ($event) use (&$seen) {
+    $payload = $event instanceof JobsMigrated ? $event->payloads->sole() : $event->payload;
+    $flags = $event instanceof JobPushed || $event instanceof JobPending ? 0 : JSON_UNESCAPED_UNICODE;
+    verify($payload::class === ($event instanceof JobPushed ? JobPayload::class : DashboardPayload::class), 'Payload class');
+    verify($payload->tags() === ['équipe:42'], 'Listener lost tags');
+    if (PHP_VERSION_ID >= 80400) {
+        verify((new ReflectionClass($payload))->isUninitializedLazyObject($payload), 'Unexpected eager JSON on '.$event::class);
+    }
+    $seen[] = [$event::class, $payload, json_encode($payload->decoded, $flags)];
+});
+
+foreach ([EventProbe::class, SecretEventProbe::class] as $type) {
+    $seen = [];
+    $id = $q->push(new $type(sample()));
+    $job = $q->pop();
+    $job->release(0);
+    $job = $q->pop();
+    verify($job->attempts() === 2, 'Attempts lost');
+    $job->fire();
+    verify(array_column($seen, 0) === [JobPending::class, JobPushed::class, JobReserved::class,
+        JobReleased::class, JobsMigrated::class, JobReserved::class, JobDeleted::class], 'Missing lifecycle event');
+    foreach ($seen as [$name, $payload, $expected]) {
+        verify($payload->value === $expected && $payload->id() === $id, 'Deferred listener saw stale '.$name);
+    }
+    verify($job->getReservedJob() === $seen[6][2], 'Reserved job snapshot mismatch');
+}
+verify(EventProbe::$handled === 2 && $q->size() === 0, 'Incomplete delivery');
+echo 'PASS '.getenv('REDIS_CLIENT')." Horizon event metadata, snapshots, release, migration and delivery\n";

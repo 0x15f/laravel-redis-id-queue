@@ -28,12 +28,14 @@ final class IdQueue extends RedisQueue
 
     private Codec $codec;
     private bool $horizon;
+    private bool $lazyEvents;
 
     public function setConfig(array $config)
     {
         parent::setConfig($config);
         $this->configureMigration($config);
         $this->horizon = $config['driver'] === 'horizon-id';
+        $this->lazyEvents = PHP_VERSION_ID >= 80400 && ($config['lazy_events'] ?? false);
         $this->codec = Codec::forConnection($config);
 
         return $this;
@@ -214,9 +216,11 @@ final class IdQueue extends RedisQueue
         $source = null;
         $publishFirst = $job !== null && ($this->config['dashboard_receipts'] ?? false);
         if ($this->horizon) {
-            $prepared = $prepared->materialize();
+            $snapshot = $this->lazyEvents ? EventJson::capture($value) : null;
+            $prepared = $snapshot?->pushed($value) ?? $prepared->materialize();
             $event = new JobPending('{}');
-            $event->payload = new DashboardPayload($prepared, $this->getConnectionName(), $name, $body, $job === null);
+            $event->payload = $snapshot?->dashboard($value, $this->getConnectionName(), $name, $body, $job === null)
+                ?? new DashboardPayload($prepared, $this->getConnectionName(), $name, $body, $job === null);
             if (! $publishFirst) {
                 $pending = $event->payload;
                 $this->event($name, $event);
@@ -275,8 +279,14 @@ final class IdQueue extends RedisQueue
                 $payload->decoded = $this->codec->decode($due[$i][0]);
                 $payload->decoded['attempts'] = (int) $due[$i][1];
                 unset($due[$i]);
-                $payload->value = json_encode($payload->decoded, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
-                $migration->payloads->push(new DashboardPayload($payload, $this->getConnectionName(), $name));
+                $flags = JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE;
+                $snapshot = $this->lazyEvents ? EventJson::capture($payload->decoded, $flags) : null;
+                if ($snapshot !== null) {
+                    $migration->payloads->push($snapshot->dashboard($payload->decoded, $this->getConnectionName(), $name));
+                } else {
+                    $payload->value = json_encode($payload->decoded, $flags);
+                    $migration->payloads->push(new DashboardPayload($payload, $this->getConnectionName(), $name));
+                }
             } catch (Throwable $error) {
                 // A corrupt body will be quarantined on reservation.
                 report($error);
@@ -356,9 +366,15 @@ final class IdQueue extends RedisQueue
 
     private function reservedEvent(string $name, object $event, Job $job): void
     {
-        $event->payload->value = $job->getReservedJob();
-        $event->payload->decoded = array_replace($job->payload(), ['attempts' => $job->attempts()]);
-        $event->payload = new DashboardPayload($event->payload, $this->getConnectionName(), $name);
+        $data = array_replace($job->payload(), ['attempts' => $job->attempts()]);
+        $snapshot = $this->lazyEvents ? $job->eventJson() : null;
+        if ($snapshot !== null) {
+            $event->payload = $snapshot->dashboard($data, $this->getConnectionName(), $name);
+        } else {
+            $event->payload->value = $job->getReservedJob();
+            $event->payload->decoded = $data;
+            $event->payload = new DashboardPayload($event->payload, $this->getConnectionName(), $name);
+        }
         $this->event($name, $event);
     }
 

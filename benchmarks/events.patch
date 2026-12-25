@@ -1,0 +1,11 @@
+--- horizon.php
++++ horizon.php
+@@ -117,0 +118 @@
++    'lazy_events' => true,
+@@ -295 +296,5 @@
+-echo json_encode(compact('mode', 'transport', 'encrypted', 'codec', 'kind', 'size', 'n', 'repeat', 'monitored', 'compressed',
++$lazy_events = PHP_VERSION_ID >= 80400 && ($queue->getConfig()['lazy_events'] ?? false);
++if (! $lazy_events || ! class_exists(\IdQueue\EventJson::class)) {
++    throw new RuntimeException('Candidate must support lazy events');
++}
++echo json_encode(compact('lazy_events', 'mode', 'transport', 'encrypted', 'codec', 'kind', 'size', 'n', 'repeat', 'monitored', 'compressed',

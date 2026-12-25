@@ -1,0 +1,96 @@
+<?php
+
+declare(strict_types=1);
+
+namespace IdQueue;
+
+use Laravel\Horizon\JobPayload;
+use ReflectionClass;
+use ReflectionReference;
+
+/**
+ * An event's raw JSON is a snapshot, independent of later changes to decoded.
+ * Only the large command string can wait. Encode all other fields now, using
+ * the producer's precision and the event's original escaping rules.
+ *
+ * @internal
+ */
+final class EventJson
+{
+    private ?string $value = null;
+
+    private function __construct(
+        private readonly string $metadata,
+        private readonly int $offset,
+        private readonly string $command,
+        private readonly int $flags,
+    ) {
+    }
+
+    public static function capture(#[\SensitiveParameter] array $data, int $flags = 0): ?self
+    {
+        $command = $data['data']['command'] ?? null;
+        if (PHP_VERSION_ID < 80400 || ! is_string($command) || strlen($command) < 16384
+            || ! is_array($data['data']) || ReflectionReference::fromArrayElement($data, 'data')
+            || ReflectionReference::fromArrayElement($data['data'], 'command')
+            || ! mb_check_encoding($command, 'UTF-8')) {
+            return null;
+        }
+
+        $data['data']['command'] = null;
+        $metadata = json_encode($data, $flags);
+        // A second command field from a payload hook makes the slot ambiguous.
+        // Use ordinary eager encoding in that case.
+        $marker = '"command":null';
+        if ($metadata === false || ($start = strpos($metadata, $marker)) === false
+            || strpos($metadata, $marker, $start + 1) !== false) {
+            return null;
+        }
+
+        return new self($metadata, $start + strlen($marker) - 4, $command, $flags);
+    }
+
+    public function value(): string
+    {
+        return $this->value ??= substr_replace(
+            $this->metadata, json_encode($this->command, $this->flags | JSON_THROW_ON_ERROR), $this->offset, 4
+        );
+    }
+
+    public function pushed(array $decoded): JobPayload
+    {
+        return $this->payload(JobPayload::class, ['decoded' => $decoded]);
+    }
+
+    public function dashboard(
+        array $decoded,
+        string $connectionName,
+        string $queueName,
+        ?string $frame = null,
+        bool $rawDispatch = false,
+    ): DashboardPayload {
+        return $this->payload(DashboardPayload::class, [
+            'decoded' => $decoded,
+            'pendingKey' => null,
+            'connectionName' => $connectionName,
+            'queueName' => $queueName,
+            'frame' => $frame,
+            'rawDispatch' => $rawDispatch,
+        ]);
+    }
+
+    private function payload(string $class, array $properties): JobPayload
+    {
+        // PHP 8.4 only. Preserve Horizon's real public property, event class,
+        // clone and serialization behavior. No job, container or worker is captured.
+        $type = new ReflectionClass($class);
+        $payload = $type->newLazyGhost(function (JobPayload $payload): void {
+            $payload->value = $this->value();
+        });
+        foreach ($properties as $name => $value) {
+            $type->getProperty($name)->setRawValueWithoutLazyInitialization($payload, $value);
+        }
+
+        return $payload;
+    }
+}

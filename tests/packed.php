@@ -107,3 +107,30 @@ foreach (['aes-128-cbc', 'aes-256-cbc', 'aes-128-gcm', 'aes-256-gcm'] as $algori
     reject($reader, packedFrame($bad, $size));
     echo "PASS packed command round trip, storage bounds and fallback ($algorithm)\n";
 }
+
+// The first fragment must align both Base64 streams, whatever the prefix
+// length. The final fragment may need zero, one or two padding bytes.
+foreach ([0, 1, 2] as $extra) {
+    foreach ([1048575, 1048576, 1048577, 1179648, 1179651, 1179654, 4194304, 4194305] as $bytes) {
+        $parts = [
+            '{"iv":"'.str_repeat('x', 24 + $extra).'","value":"',
+            random_bytes($bytes),
+            '","mac":"test"}',
+        ];
+        $command = base64_encode($parts[0].base64_encode($parts[1]).$parts[2]);
+        check(PackedCommand::pack($command."\n") === null, 'Noncanonical outer encoding accepted');
+        $malformed = base64_encode($parts[0].base64_encode($parts[1])."\n".$parts[2]);
+        check(PackedCommand::pack($malformed) === null, 'Noncanonical inner encoding accepted');
+        unset($malformed);
+        $stored = strlen(serialize($parts));
+        $length = strlen(serialize($command));
+        check(PackedCommand::pack($command) === $parts, 'Packing large ciphertext changed its bytes');
+        check(PackedCommand::unpack($parts, $stored, $length, true) === $command, 'Large command changed');
+        try {
+            PackedCommand::unpack($parts, $stored, $length - 1, true);
+            throw new RuntimeException('Incorrect large command size accepted');
+        } catch (LengthException) {
+        }
+    }
+}
+echo "PASS large packed command alignment and size checks\n";

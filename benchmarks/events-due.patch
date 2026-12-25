@@ -1,0 +1,42 @@
+--- due.py
++++ due.py
+@@ -21 +21 @@
+-    'previous': '2e2a61cae910736bd2c2dd09076b5176d849c572aa0e470bf91c1849382dbed3',
++    'previous': 'b683d3a7424f4129251b16ecb4c8ad6dee9581a929002b26952bdb6096f95385',
+@@ -25,9 +25,2 @@
+-    ('redis-id', False, 1, False, 'catalog', 4096),
+-    ('redis-id', True, 1, True, 'catalog', 4096),
+-    ('horizon-id', False, 1, False, 'catalog', 256),
+-    ('horizon-id', False, 1, False, 'catalog', 4096),
+-    ('horizon-id', False, 1, True, 'catalog', 4096),
+-    ('horizon-id', False, 1, True, 'mixed', 65536),
+-    ('horizon-id', False, 100, True, 'catalog', 4096),
+-    ('horizon-id', False, 100, True, 'mixed', 65536),
+-    ('horizon-id', True, 1, True, 'catalog', 4096),
++    ('horizon-id', retry, batch, encrypted, 'mixed', 65536)
++    for retry, batch in [(False, 1), (False, 100), (True, 1)] for encrypted in (False, True)
+@@ -57,0 +51,5 @@
++            if label == 'candidate':
++                text = script.read_text()
++                marker = "'compress_encrypted' => true,"
++                assert text.count(marker) == 1
++                script.write_text(text.replace(marker, marker + " 'lazy_events' => true,"))
+@@ -71 +69 @@
+-            row.update(variant=label, source_sha256=digest, cpu=args.cpu)
++            row.update(lazy_events=label == "candidate", variant=label, source_sha256=digest, cpu=args.cpu)
+@@ -84,0 +83,2 @@
++            if row['lazy_events'] is not (row['variant'] == 'candidate'):
++                raise ValueError('Wrong event configuration')
+@@ -87 +87,4 @@
+-            groups.setdefault((row['transport'], *case), {}).setdefault(row['variant'], []).append(bench.measure(row))
++            groups.setdefault((row['transport'], *case), {}).setdefault(row['variant'], []).append({
++                **bench.measure(row), 'drain_extra_B': row['drain']['php_extra_bytes'],
++                'drain_php_us': row['drain']['php_cpu_us'] / row['n'],
++            })
+@@ -96 +99 @@
+-            for metric in ('jobs_s', 'php_us', 'redis_us', 'php_extra_B', 'queue_B', 'drain_B', 'resp_B',
++            for metric in ('drain_extra_B', 'drain_php_us', 'jobs_s', 'php_us', 'redis_us', 'php_extra_B', 'queue_B', 'drain_B', 'resp_B',
+@@ -123,0 +127,3 @@
++        subprocess.run(['php', '-r', 'exit(PHP_VERSION_ID >= 80400 ? 0 : 1);'], check=True)
++        if not (args.candidate / 'src/EventJson.php').exists():
++            raise ValueError('Candidate must support deferred events')

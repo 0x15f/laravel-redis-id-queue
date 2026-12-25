@@ -26,6 +26,12 @@ Four more runs processed 10,000 jobs each, half encrypted. Each included 2,000 r
 
 Use the setup below with `SOAK_PACK_ENCRYPTED=1` and `SOAK_REUSE_PENDING=0` or `1` in the PHP environment. Set the job count to 10000.
 
+## Large jobs with deferred events
+
+Two producers and four consumers handled 5,000 jobs on [PhpRedis](../results/events-delivery-phpredis.json) and 5,000 on [Predis](../results/events-delivery-predis.json). Each run included 2,500 encrypted jobs, 1,000 releases, 294 delays and a worker killed after reservation. Across the two runs all 10,000 UUIDs and completed Horizon records matched. There were no missing or duplicate recorded effects, outstanding receipts, orphan queue keys or worker timers. This covers a crash before the handler starts.
+
+Use the setup below with `SOAK_LAZY_EVENTS=1`, `SOAK_PACK_ENCRYPTED=1`, `SOAK_REUSE_PENDING=0` and a job count of 5000. This increases the minimum row count to 320 so both plain and encrypted job commands exceed 16 KiB. Both runs used a single logical CPU, Zstd level 3, body mirroring and receipts. Use the [controlled comparisons](Worker.md) for performance estimates.
+
 ## Reproduce
 
 Use the [test environment](../TESTING.md), Linux with pcntl and POSIX, and an isolated standalone Redis instance on 127.0.0.1 port 16381. PhpRedis is required for Zstd and memory sampling with either client. Unset `REDIS_URL` and start in the package checkout.

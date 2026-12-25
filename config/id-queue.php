@@ -9,6 +9,7 @@ return [
     'compress_encrypted' => env('ID_QUEUE_COMPRESS_ENCRYPTED', false),
     'pack_encrypted' => env('ID_QUEUE_PACK_ENCRYPTED', false),
     'exclude_encrypted' => [],
+    'lazy_events' => env('ID_QUEUE_LAZY_EVENTS', false),
     'reuse_pending' => env('ID_QUEUE_REUSE_PENDING', false),
     'mirror_bodies' => env('ID_QUEUE_MIRROR_BODIES', false),
     'dashboard_receipts' => env('ID_QUEUE_DASHBOARD_RECEIPTS', false),

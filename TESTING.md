@@ -8,6 +8,8 @@ For changes after v0.3.0, run the [three-version comparison](docs/Dispatch.md#re
 
 For the IQ3 changes, reproduce the [default comparison](docs/Frames.md#reproduce), [encrypted packing](docs/PackedBenchmarks.md#reproduce) and [packing without compression](docs/PackOnly.md#reproduce). The standalone script includes [packed frames](tests/packed.php), both missing-decoder modes and the rollout checks. Run the [delivery workload](docs/Soak.md#delivery-with-encrypted-packing-enabled) separately.
 
+For deferred Horizon events, see the [worker and migration comparison](docs/Worker.md#reproduce), [packed jobs](docs/WorkerPacked.md#reproduce), [large IQ3 commands](docs/PackedMemory.md) and [concurrent recovery](docs/Soak.md#large-jobs-with-deferred-events).
+
 ## Rebuild the supplied results
 
 This function writes the CSVs, an offline explorer and the Markdown report in a scratch directory. The original files stay intact.

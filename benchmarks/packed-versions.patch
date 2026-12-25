@@ -1,0 +1,90 @@
+--- packed.py
++++ packed.py
+@@ -2 +2 @@
+-"""Compare encrypted Horizon jobs in v0.3.0, the candidate default and IQ3."""
++"""Compare encrypted Horizon jobs in v0.3.0, 7ac7e03 and the candidate."""
+@@ -20 +20,2 @@
+-VARIANTS = ('v0.3.0', 'default', 'packed')
++PREVIOUS = 'b683d3a7424f4129251b16ecb4c8ad6dee9581a929002b26952bdb6096f95385'
++VARIANTS = ('v0.3.0', 'previous', 'candidate')
+@@ -35 +36 @@
+-    packed = row['variant'] == 'packed'
++    packed = row['variant'] != 'v0.3.0'
+@@ -37,0 +39 @@
++            or row['lazy_events'] is not (row['variant'] == 'candidate')
+@@ -44 +46,3 @@
+-    bench.PORT = '16431'
++    bench.PORT = '16430'
++    if bench.fingerprint(args.previous) != PREVIOUS:
++        raise ValueError('Use 7ac7e03 for --previous')
+@@ -53,2 +57,2 @@
+-        copies = []
+-        for name, source in [('v0.3.0', args.baseline), ('candidate', bench.HERE.parent)]:
++        copies = {}
++        for name, source in zip(VARIANTS, (args.baseline, args.previous, bench.HERE.parent), strict=True):
+@@ -59 +63 @@
+-            copies.append((script, digest))
++            copies[name] = script, digest
+@@ -62,2 +66,3 @@
+-            script, digest = copies[0 if variant == 'v0.3.0' else 1]
+-            env.update(BENCH_REDIS_ID=run_id, REDIS_CLIENT=client, BENCH_PACK=str(int(variant == 'packed')))
++            script, digest = copies[variant]
++            env.update(BENCH_REDIS_ID=run_id, REDIS_CLIENT=client,
++                       BENCH_PACK=str(int(variant != 'v0.3.0')), BENCH_LAZY=str(int(variant == 'candidate')))
+@@ -84,0 +90,3 @@
++            for stage in ('enqueue', 'drain'):
++                values[stage + '_php_us'] = row[stage]['php_cpu_us'] / row['n']
++                values[stage + '_extra_B'] = row[stage]['php_extra_bytes']
+@@ -87,2 +95,2 @@
+-    if (digests['v0.3.0'] != {BASELINE} or len(cpus) != 1 or len(digests['default']) != 1
+-            or digests['default'] != digests['packed']):
++    if (digests['v0.3.0'] != {BASELINE} or len(cpus) != 1 or digests['previous'] != {PREVIOUS}
++            or len(digests['candidate']) != 1):
+@@ -94 +102,2 @@
+-                      'read_php_us', 'php_extra_B', 'read_extra_B', 'redis_queued_B', 'redis_retained_B'):
++                      'read_php_us', 'php_extra_B', 'read_extra_B', 'redis_queued_B', 'redis_retained_B',
++                      'enqueue_php_us', 'drain_php_us', 'enqueue_extra_B', 'drain_extra_B', 'read_B', 'drain_B'):
+@@ -100 +109 @@
+-            for label, variant in [('baseline', 'v0.3.0'), ('default', 'default')]:
++            for label, variant in [('baseline', 'v0.3.0'), ('previous', 'previous')]:
+@@ -117,0 +127 @@
++    parser.add_argument('--previous', type=Path)
+@@ -121,2 +131,2 @@
+-        if not opts.baseline:
+-            parser.error('Provide --baseline with --horizon')
++        if not opts.baseline or not opts.previous:
++            parser.error('Provide --baseline and --previous with --horizon')
+--- packed.patch
++++ packed.patch
+@@ -3 +3,7 @@
+-@@ -117,0 +118 @@
++@@ -113,0 +114,4 @@
+++$lazy_events = getenv('BENCH_LAZY') === '1';
+++if ($lazy_events && PHP_VERSION_ID < 80400) {
+++    throw new RuntimeException('Lazy events require PHP 8.4 or newer');
+++}
++@@ -117,0 +122,2 @@
+++    ...($lazy_events ? ['lazy_events' => true] : []),
+@@ -5 +11 @@
+-@@ -139 +140 @@
++@@ -139 +145 @@
+@@ -7,2 +13,2 @@
+-+if ($port !== 16431 || ! getenv('BENCH_REDIS_ID')
+-@@ -177 +178,3 @@
+++if ($port !== 16430 || ! getenv('BENCH_REDIS_ID')
++@@ -177 +183,3 @@
+@@ -13 +19 @@
+-@@ -239,0 +243,2 @@
++@@ -239,0 +248,2 @@
+@@ -16 +22 @@
+-@@ -258,0 +264,4 @@
++@@ -258,0 +269,4 @@
+@@ -21 +27 @@
+-@@ -262 +271 @@
++@@ -262 +276 @@
+@@ -24 +30 @@
+-@@ -295 +304 @@
++@@ -295 +309 @@
+@@ -26 +32 @@
+-+echo json_encode(compact('version', 'frame_bytes', 'mode', 'transport', 'encrypted', 'codec', 'kind', 'size', 'n', 'repeat', 'monitored', 'compressed',
+++echo json_encode(compact('lazy_events', 'version', 'frame_bytes', 'mode', 'transport', 'encrypted', 'codec', 'kind', 'size', 'n', 'repeat', 'monitored', 'compressed',

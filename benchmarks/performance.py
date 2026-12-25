@@ -98,6 +98,9 @@ def run(args):
         env['BENCH_REDIS_ID'] = run_id
         copies = {label: snapshot(source, Path(tmp) / label)
                   for label, source in sources.items()}
+        if args.lazy_events:
+            subprocess.run(['patch', '--batch', '-p0', '-i', HERE / 'events.patch'],
+                           cwd=copies['candidate'][0].parent, check=True)
         for repeat in range(1, args.reps + 1):
             for kind, size in CASES:
                 for encrypted in (False, True):
@@ -111,6 +114,8 @@ def run(args):
                         if not raw.startswith('{'):
                             raise RuntimeError(raw[:800])
                         row = json.loads(raw)
+                        if row.get('lazy_events', False) is not (args.lazy_events and variant == 'candidate'):
+                            raise RuntimeError('Unexpected event settings')
                         if row['transport'] != args.client or row['encrypted'] != encrypted or row['monitored'] or row['codec'] != 'zstd':
                             raise RuntimeError('Unexpected benchmark mode')
                         if row['compressed'] != (0 if size == 256 else args.jobs):
@@ -127,6 +132,7 @@ def summarize(args):
     jobs = set()
     clients = set()
     modes = set()
+    event_modes = set()
     with args.input.open() as f:
         for row in map(json.loads, f):
             # Older runs predate the opt-in mode and always used the default.
@@ -136,6 +142,12 @@ def summarize(args):
             modes.add(requested)
             if len(modes) != 1:
                 raise ValueError('Mixed reuse_pending modes. Summarize default and opt-in samples separately.')
+            if row['variant'] == 'candidate':
+                event_modes.add(row.get('lazy_events', False))
+                if len(event_modes) != 1:
+                    raise ValueError('Mixed candidate event settings')
+            elif row.get('lazy_events'):
+                raise ValueError('Unexpected baseline event settings')
             key = (row['kind'], row['size'], row['encrypted'], row['variant'])
             if row['repeat'] in groups[key] or row['monitored'] or row['codec'] != 'zstd':
                 raise ValueError('Unexpected settings or duplicate sample')
@@ -158,6 +170,8 @@ def summarize(args):
         row = dict(zip(('kind', 'bytes', 'encrypted', 'variant'), key))
         row.update(transport=next(iter(clients)), reuse_pending=next(iter(modes)),
                    reps=reps, jobs=reps * next(iter(jobs)))
+        if True in event_modes:
+            row['lazy_events'] = row['variant'] == 'candidate'
         for metric in samples[1]:
             values = [value[metric] for value in samples.values()]
             ref = median(value[metric] for value in base.values())
@@ -185,6 +199,8 @@ if __name__ == '__main__':
     start.add_argument('--cpu', type=int, help='Pin both PHP and Redis to this Linux logical CPU')
     start.add_argument('--reuse-pending', action='store_true',
                        help='Request server-side reuse of the pending Horizon frame. v0.3.0 ignores this setting.')
+    start.add_argument('--lazy-events', action='store_true',
+                       help='Enable deferred Horizon event JSON on the candidate only (PHP 8.4+)')
     start.add_argument('--client', choices=['phpredis', 'predis'], default='phpredis')
     start.add_argument('--jobs', type=int, default=150)
     start.add_argument('--reps', type=int, default=4)

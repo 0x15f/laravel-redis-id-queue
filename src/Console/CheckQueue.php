@@ -64,6 +64,7 @@ final class CheckQueue extends Command
             'dashboard' => $driver === 'horizon-id' ? config('id-queue.dashboard') : false,
             'readable_frame_versions' => [1, 2, 3],
             'packable_envelope' => $packable,
+            'lazy_events' => $driver === 'horizon-id' && PHP_VERSION_ID >= 80400 && ($config['lazy_events'] ?? false),
             'pack_encrypted' => $config['pack_encrypted'] ?? false,
             'compress_encrypted' => $config['compress_encrypted'] ?? false,
             'retry_after' => $config['retry_after'] ?? 90,

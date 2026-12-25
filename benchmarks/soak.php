@@ -27,7 +27,10 @@ function productData(int $n): string
     $row = json_encode(['sku' => MARKER.$n, 'group' => $n % 31, 'price' => $n % 997,
         'size' => ['small', 'medium', 'large'][$n % 3]], JSON_THROW_ON_ERROR);
 
-    return str_repeat($row."\n", 70 + $n % 110);
+    // Keep both plain and encrypted commands above the lazy event threshold.
+    $minimum = getenv('SOAK_LAZY_EVENTS') === '1' ? 320 : 70;
+
+    return str_repeat($row."\n", $minimum + $n % 110);
 }
 
 function releases(int $n): bool
@@ -89,6 +92,7 @@ function connectApp(string $prefix): array
             'driver' => 'horizon-id', 'connection' => 'default', 'queue' => CHANNEL,
             'retry_after' => 4, 'codec' => 'zstd', 'required_codecs' => ['zstd'],
             'compress_encrypted' => true, 'mirror_bodies' => true,
+            'lazy_events' => getenv('SOAK_LAZY_EVENTS') === '1',
             'pack_encrypted' => getenv('SOAK_PACK_ENCRYPTED') === '1',
             'dashboard_receipts' => getenv('SOAK_REUSE_PENDING') !== '1',
         ],
@@ -329,6 +333,7 @@ try {
     $means = auditHistory($audit, $queue, $jobs);
     echo json_encode([
         'client' => config('database.redis.client'), 'jobs' => $jobs,
+        'lazy_events' => config('queue.connections.soak.lazy_events'),
         'pack_encrypted' => config('queue.connections.soak.pack_encrypted'),
         'reuse_pending' => config('id-queue.reuse_pending'),
         'dashboard_receipts' => config('queue.connections.soak.dashboard_receipts'),

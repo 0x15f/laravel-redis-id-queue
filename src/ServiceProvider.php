@@ -156,7 +156,7 @@ final class ServiceProvider extends Provider
                         }
                     }
 
-                    foreach (['mirror_bodies', 'dashboard_receipts', 'compress_encrypted', 'pack_encrypted'] as $flag) {
+                    foreach (['mirror_bodies', 'dashboard_receipts', 'compress_encrypted', 'pack_encrypted', 'lazy_events'] as $flag) {
                         if (isset($config[$flag]) && ! is_bool($config[$flag])) {
                             throw new InvalidArgumentException("$flag must be a boolean.");
                         }

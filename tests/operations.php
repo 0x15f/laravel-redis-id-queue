@@ -75,14 +75,14 @@ config([
     'app.key' => 'base64:'.base64_encode(random_bytes(32)),
     'queue.connections.preflight' => [
         'driver' => 'redis-id', 'connection' => 'default', 'queue' => 'preflight',
-        'codec' => 'zstd', 'pack_encrypted' => true, 'compress_encrypted' => false,
+        'codec' => 'zstd', 'pack_encrypted' => true, 'compress_encrypted' => false, 'lazy_events' => true,
     ],
 ]);
 $kernel = app(\Illuminate\Contracts\Console\Kernel::class);
 verify($kernel->call('id-queue:check', ['connection' => 'preflight']) === 0, 'Failed reader preflight');
 $checked = json_decode($kernel->output(), true, flags: JSON_THROW_ON_ERROR);
 verify($checked['readable_frame_versions'] === [1, 2, 3] && $checked['pack_encrypted']
-    && $checked['packable_envelope'] && ! $checked['compress_encrypted'], 'Unexpected packing capabilities');
+    && ! $checked['lazy_events'] && $checked['packable_envelope'] && ! $checked['compress_encrypted'], 'Unexpected packing capabilities');
 
 config(['database.connections.probe' => ['driver' => 'sqlite', 'database' => ':memory:']]);
 $db = app('db')->connection('probe');

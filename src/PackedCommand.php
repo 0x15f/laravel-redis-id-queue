@@ -36,12 +36,26 @@ final class PackedCommand
             return null;
         }
 
+        // Check each layer separately for large inputs. Avoid holding the
+        // original command, the decoded bytes and a second full command at once.
+        $large = strlen($json) >= 1048576;
+        if ($large && base64_encode($json) !== $command) {
+            return null;
+        }
+
         $value = base64_decode(substr($json, $start, $end - $start));
         if ($value === false || $value === '') {
             return null;
         }
 
         $parts = [substr($json, 0, $start), $value, substr($json, $end)];
+        if ($large) {
+            $encoded = base64_encode($value);
+
+            return strlen($encoded) === $end - $start
+                && substr_compare($json, $encoded, $start, strlen($encoded)) === 0 ? $parts : null;
+        }
+
         unset($json);
 
         // Preserve custom and noncanonical input exactly or use the old format.
@@ -64,7 +78,13 @@ final class PackedCommand
         // Only the command changed. Retain the producer's actual metadata
         // length even when the reader uses different float precision.
         // A serialized string is s:<decimal byte count>:"<bytes>";
-        $expanded = $bodySize - strlen(serialize($parts)) + $size + strlen((string) $size) + 6;
+        $bytes = strlen($parts[1]);
+        // Large strings cannot alias either 256-byte header. Account for
+        // their bytes and decimal length without serializing the ciphertext.
+        $stored = $bytes > 4096
+            ? strlen(serialize([$parts[0], '', $parts[2]])) + $bytes + strlen((string) $bytes) - 1
+            : strlen(serialize($parts));
+        $expanded = $bodySize - $stored + $size + strlen((string) $size) + 6;
         if ($size > $limit || $expanded > $limit || ($exact && $expanded !== $limit)) {
             throw new LengthException('Unexpected packed payload size.');
         }
@@ -74,6 +94,25 @@ final class PackedCommand
 
     private static function render(#[\SensitiveParameter] array $parts): string
     {
-        return base64_encode($parts[0].base64_encode($parts[1]).$parts[2]);
+        $bytes = strlen($parts[1]);
+        // Beyond 4 MiB the repeated buffer growth costs more CPU than a single pass.
+        if ($bytes < 1048576 || $bytes > 4194304) {
+            return base64_encode($parts[0].base64_encode($parts[1]).$parts[2]);
+        }
+
+        // Keep both Base64 streams on complete groups of three bytes.
+        // Each inner triple adds four bytes to the outer input. Align
+        // the prefix once. Split into about twelve chunks to limit both
+        // the intermediate strings and the number of reallocations.
+        $chunk = 9 * intdiv($bytes, 12 * 9);
+        $offset = $chunk + 3 * ((3 - strlen($parts[0]) % 3) % 3);
+        $result = base64_encode($parts[0].base64_encode(substr($parts[1], 0, $offset)));
+        while ($offset + $chunk < $bytes) {
+            $result .= base64_encode(base64_encode(substr($parts[1], $offset, $chunk)));
+            $offset += $chunk;
+        }
+        $result .= base64_encode(base64_encode(substr($parts[1], $offset)).$parts[2]);
+
+        return $result;
     }
 }

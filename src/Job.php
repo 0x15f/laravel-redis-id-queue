@@ -16,6 +16,7 @@ final class Job extends RedisJob
 {
     public bool $acknowledged = false;
     public ?float $horizonTimer = null;
+    private ?EventJson $eventJson = null;
 
     public function __construct(
         Container $container,
@@ -104,9 +105,22 @@ final class Job extends RedisJob
         return $this->job ??= json_encode($this->decoded, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
     }
 
+    /** @internal Share one immutable snapshot across reservation, release and deletion. */
+    public function eventJson(): ?EventJson
+    {
+        if ($this->reserved !== null) {
+            return null;
+        }
+
+        return $this->eventJson ??= EventJson::capture(
+            array_replace($this->decoded, ['attempts' => $this->attempts()]),
+            JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR
+        );
+    }
+
     public function getReservedJob()
     {
-        return $this->reserved ??= json_encode(
+        return $this->reserved ??= $this->eventJson?->value() ?? json_encode(
             array_replace($this->decoded, ['attempts' => $this->attempts()]),
             JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR
         );

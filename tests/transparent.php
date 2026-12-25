@@ -141,7 +141,7 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
     $deploy = static function (array $options = []) use ($driver, $name, $horizon, $packed): array {
         config(["queue.connections.$name" => $options + [
             'driver' => $driver, 'queue' => $name, 'connection' => 'default', 'migration' => 'id',
-            'compress_encrypted' => true, 'pack_encrypted' => $packed, 'codec' => 'zstd', 'mirror_bodies' => true,
+            'compress_encrypted' => true, 'pack_encrypted' => $packed, 'lazy_events' => $packed, 'codec' => 'zstd', 'mirror_bodies' => true,
             'dashboard_receipts' => $horizon,
         ]]);
         $manager = clone app('queue');
@@ -251,6 +251,7 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
     }
     foreach ([
         ['pack_encrypted' => 'false'],
+        ['lazy_events' => 'false'],
         ['compress_encrypted' => 'false'],
         ['exclude_encrypted' => [EncryptedImport::class => true]],
     ] as $bad) {

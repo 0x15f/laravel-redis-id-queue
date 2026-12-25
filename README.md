@@ -25,6 +25,8 @@ Small jobs containing only a model ID can use **more Redis memory** because of t
 
 **Already encrypting jobs?** The optional [IQ3 format](docs/Encryption.md#pack-encrypted-commands) removes Base64 overhead from the command in Redis and compact Horizon history. With Zstd level 3 enabled in both runs, packing alone [reduced median traffic by 39.4%](docs/PackedBenchmarks.md). It also helps [without compressing plaintext](docs/PackOnly.md). PHP CPU increased slightly at the median. **Keep packing off until every reader supports IQ3.** Older workers can quarantine these jobs.
 
+**Large jobs on PHP 8.4+** can [defer Horizon event JSON](docs/Worker.md) when listeners only read metadata. Leave this off if listeners routinely inspect the full JSON or cast payload objects to arrays. The Redis data format stays the same.
+
 See the [performance comparison with v0.3.0](docs/Dispatch.md) and [validation report](docs/Validation.md) for migration and failover coverage, including known limitations.
 
 ## Requirements
@@ -91,6 +93,7 @@ Publish the optional config file with `php artisan vendor:publish --tag=id-queue
 | `ID_QUEUE_CODEC` | `zstd` | Choose `zstd`, `lz4` or `none` |
 | `ID_QUEUE_THRESHOLD` | `1024` | Minimum bytes to try compression. The encoded result must save at least 5% |
 | `ID_QUEUE_COMPRESS_ENCRYPTED` | `false` | Compress existing encrypted commands inside Laravel encryption |
+| `ID_QUEUE_LAZY_EVENTS` | `false` | [Defer raw Horizon event JSON](docs/Worker.md) for commands of 16 KiB or more on PHP 8.4+ |
 | `ID_QUEUE_PACK_ENCRYPTED` | `false` | Store eligible encrypted commands as binary in IQ3. Requires [compatible readers](docs/Encryption.md#pack-encrypted-commands) everywhere |
 | `ID_QUEUE_DASHBOARD` | `auto` | Follow the rollout or explicitly select `read`, `true` or `false` |
 | `ID_QUEUE_MIRROR_BODIES` | `false` | [Keep a second body hash](docs/Storage.md) for automatic repair |

@@ -263,6 +263,7 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
     foreach ([[false, false], [true, false], [true, true]] as [$compress, $exclude]) {
         config(["queue.connections.$name" => $options + [
             'pack_encrypted' => true,
+            'lazy_events' => true,
             'compress_encrypted' => $compress,
             'exclude_encrypted' => $exclude ? [ClusterEncryptedProbe::class] : [],
         ]]);

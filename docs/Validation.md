@@ -2,9 +2,15 @@
 
 These checks used disposable Redis instances, synthetic jobs and clean Laravel applications. They establish compatibility for the combinations below. Production traffic, network topology and failover policies can give different results.
 
+## Deferred Horizon events and IQ3 memory
+
+The [worker comparison](Worker.md) used the opt-in event setting, independently of IQ3. The full disposable suite ran on PHP 8.3.38 with Laravel 12.78 and PHP 8.4.29 with Laravel 13.48 and 13.49, using Horizon 5.52. Each ran PhpRedis and Predis. The [event tests](../tests/events.php) exercise both PHP runtimes. They cover payload mutation, object and JSON serialization, exact JSON bytes, retries and ordered event delivery to a listener that retains payloads. The [packed cases](../tests/transparent.php) enable both settings.
+
+On the locked 13.48 environment both clients passed the three-primary cluster, history, migration, pressure, planned promotion and forced outage tests. The [concurrent test](Soak.md#large-jobs-with-deferred-events) audited 10,000 jobs. Replication was confirmed before the forced outage. These checks do not establish exactly-once external effects or guarantee recovery of an unreplicated write.
+
 ## IQ3 reader and opt-in writer
 
-The [latest default benchmark](Frames.md) keeps packing disabled. The [encrypted matrix](PackedBenchmarks.md) isolates the opt-in setting and the [packing-only matrix](PackOnly.md) tests incompressible jobs and uncompressed baselines. Older measurements below predate IQ3. **The earlier mixed-version runs do not establish backward readability of IQ3.** Follow the [reader-first rollout](Encryption.md#deploy-readers-first).
+The [7ac7e03 default benchmark](Frames.md) keeps packing disabled. The [encrypted matrix](PackedBenchmarks.md) isolates the opt-in setting and the [packing-only matrix](PackOnly.md) tests incompressible jobs and uncompressed baselines. Older measurements below predate IQ3. **The earlier mixed-version runs do not establish backward readability of IQ3.** Follow the [reader-first rollout](Encryption.md#deploy-readers-first).
 
 The new test runs covered Laravel 12.78, 13.48 and 13.49 and the separate 13.48 fixture with Horizon changes. Both clients exercised encrypted commands, releases, key changes, history and retries with packing off and on. The [codec tests](../tests/packed.php) cover CBC and GCM, precision differences, size limits, checksums and fallback. Missing LZ4 deferred compressed jobs in both formats without spending an attempt. Both clients passed planned promotion and forced primary failure with a mix of plain and packed jobs after replication. The [40,000-job delivery run](Soak.md#delivery-with-encrypted-packing-enabled) checks recovery before the handler executes. It cannot exclude duplicate external effects or data loss during an unreplicated write.
 

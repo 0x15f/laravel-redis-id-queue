@@ -135,6 +135,7 @@ config([
         'codec' => 'zstd',
         'compress_encrypted' => true,
         'pack_encrypted' => true,
+        'lazy_events' => true,
         'queue' => $name,
         'retry_after' => 90,
         'mirror_bodies' => true,
