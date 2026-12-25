@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.0](https://github.com/0x15f/laravel-redis-id-queue/compare/v0.2.0...v0.3.0) (2026-12-25)
+
+
+### Features
+
+* compress unchanged encrypted jobs and roll out across Laravel Redis queues ([c6dd1d2](https://github.com/0x15f/laravel-redis-id-queue/commit/c6dd1d2fddcc0cadee2f11e3d97cb3141c707972))
+
+
+### Bug Fixes
+
+* recover Predis slot discovery when a cluster seed refuses connections ([aa8e960](https://github.com/0x15f/laravel-redis-id-queue/commit/aa8e960bef56d606010a224da943359766674cde))
+
 ## [0.2.0](https://github.com/0x15f/laravel-redis-id-queue/compare/v0.1.0...v0.2.0) (2026-12-25)
 
 
