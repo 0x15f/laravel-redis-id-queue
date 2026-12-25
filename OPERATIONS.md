@@ -36,7 +36,34 @@ Keep `block_for` at its default of `null` or choose a finite positive interval. 
 
 **Missing codec.** The worker reports the error, puts the intact job back on the delayed queue for 60 seconds and reverses the attempt increment. Restore the extension on the affected hosts and restart workers. Changing the codec on producers only changes future writes.
 
-**Invalid queue payload.** A failed frame validation moves the body to `:quarantine`. The worker raises an exception and the job leaves normal processing. Clearing the queue preserves this hash. Restrict access to it as you would to job data. Preserve a copy before investigating and check application logs for earlier attempts. After checking for prior side effects, use the original application data to dispatch a replacement if needed. There is no automatic replay from quarantine.
+**Invalid queue payload.** With [mirroring](docs/Storage.md) enabled, the worker first tries to repair a missing or damaged body. A failed validation with no usable copy moves the body to `:quarantine`. The worker raises an exception and the job leaves normal processing. Clearing the queue preserves this hash. Restrict access to it as you would to job data. Preserve a copy before investigating and check application logs for earlier attempts. After checking for prior side effects, use the original application data to dispatch a replacement if needed. There is no automatic replay from quarantine.
+
+## Recover interrupted Horizon updates
+
+Enable compact storage throughout the application first. Add these options to your `horizon-id` queue connection.
+
+```php
+'required_codecs' => ['zstd'],
+'mirror_bodies' => true,
+'dashboard_receipts' => true,
+```
+
+Schedule a repair pass in `routes/console.php` for each queue using receipts. This example uses the README configuration.
+
+```php
+use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Facades\Schedule;
+
+Schedule::call(function () {
+    Queue::connection('catalog')->repairDashboard('catalog-v2', 50);
+})->everyMinute();
+```
+
+Run Laravel’s scheduler on a host with all required decoders. The acknowledgement script saves the body and outcome in `:receipts` and adds an ID to `:receipt-due`. A normal Horizon update removes both. If a worker exits between writes, the receipt becomes eligible after 60 seconds. Each pass claims a bounded batch for 60 seconds and loads one body at a time. Failed entries become eligible again.
+
+Replay updates Horizon without running the handler again. Recovered failures use a placeholder if the original exception was lost. Metrics, application listeners and the Laravel failed-job database are outside this repair. An interrupted dispatch or release can leave the dashboard stale until the next reservation. Raw retries that reuse a UUID reset its dashboard record before enqueue.
+
+Run `php artisan id-queue:check catalog --queue=catalog-v2` to monitor receipt counts, overdue entries and quarantine. A growing backlog consumes memory. Check the scheduler, logs and dashboard Redis availability. Drain receipts before disabling repair or switching to read mode.
 
 **Unreadable Horizon record.** A corrupt dashboard record can cause a page or retry request to fail. Check that every reader has the required extensions and `ID_QUEUE_DASHBOARD=read` or `true` before treating a record as damaged. A missing or stale dashboard entry alone cannot tell you whether a job ran. Queue operations and Horizon writes commit separately.
 
@@ -44,7 +71,7 @@ Keep `block_for` at its default of `null` or choose a finite positive interval. 
 
 - The 12-byte header identifies the format version, codec, original length and CRC32. The envelope is a serialized PHP array containing arrays, scalars and null. The decoder checks size, nesting and checksum. The Laravel command stays serialized until Laravel handles the job. CRC32 detects accidental damage. Only trusted producers should have write access.
 - Lua scripts update queue state atomically. PhpRedis caches script digests and falls back after `NOSCRIPT`. Predis uses `EVAL`. Bulk dispatch submits jobs individually, so an error partway through can leave some jobs queued. Inspecting a whole queue can load every matching body into memory.
-- In compact mode the package changes Horizon’s metrics listener and skips monitored-tag lookups for empty tag lists. Both `read` and `true` replace the job repository and failed-event listener. Test custom bindings, retry flows and direct Redis consumers before rollout.
-- The [test suite](TESTING.md) exercises a standalone Redis server. Test failover, persistence, your process manager and representative concurrency before routing production jobs.
+- In compact mode the package changes Horizon’s metrics listener and skips monitored-tag lookups for empty tag lists. Both `read` and `true` replace the job repository. The failed-event listener checks ID acknowledgements whenever Horizon is installed. Test custom bindings, retry flows and direct Redis consumers before rollout.
+- The [test suite](TESTING.md) covers standalone Redis, [Redis Cluster](docs/Cluster.md) and [replica promotion](docs/Failover.md). Test failover, persistence, your process manager and representative concurrency before routing production jobs.
 
 [Configuration and rollback](README.md#risks-and-rollback)

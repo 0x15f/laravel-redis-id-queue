@@ -77,9 +77,25 @@ The `php -n` tests assume Redis and LZ4 are dynamically loaded extensions. See [
 - The meter matched known Redis protocol byte counts for idle intervals, PING, pipelined commands and binary SET/GET through 1 MiB.
 - The two additional Horizon PHPUnit logs record selected regression runs of 62 tests and 10 tests. The commands above cover the standalone package harness. They do not run Horizon's full test suite.
 
+## Cluster and rolling migration checks
+
+After preparing the same test app, run these checks on an isolated Linux host with Docker, redis-cli and redis-server. The three-primary test needs free loopback ports 17400–17402 and 27400–27402. The [failover harness](docs/Failover.md) creates a separate six-node cluster and checks process ownership before initiating a promotion or stopping a primary.
+
+```bash
+timeout 60 sh scripts/cluster.sh
+for client in phpredis predis; do
+    REDIS_CLIENT="$client" php tests/cluster.php "$stock"
+    REDIS_PORT=16382 REDIS_CLIENT="$client" php tests/migration.php "$stock" --cluster
+done
+timeout 180 sh scripts/failover.sh "$stock"
+IDQ_CRASH_TEST=1 timeout 180 sh scripts/failover.sh "$stock"
+```
+
+The standalone script also runs both clients through dual reads, rollback, missing and corrupt bodies, lease expiry, failed hooks, cache locks, receipt replay and unsafe Redis key types. Check [migration](docs/Migration.md) for the application rollout sequence and [safeguard overhead](docs/Overhead.md) for the new benchmark.
+
 ## Collect fresh measurements
 
-Create the earlier driver in a separate scratch tree. The patch uses the current `src` directory as input. Apply it only inside the copy.
+The original matrix used v0.1.0. Run this section in a clean checkout of that tag and reset `repo` to its absolute path. The previous driver patch applies to those sources. Use the [current benchmark](docs/Overhead.md#reproduce) for mirroring and receipts.
 
 ```bash
 export ID_QUEUE_PRIOR="$work/previous"

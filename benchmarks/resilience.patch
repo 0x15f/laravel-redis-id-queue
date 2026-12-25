@@ -1,0 +1,20 @@
+--- horizon.php
++++ horizon.php
+@@ -67,0 +68,2 @@
++$mirror = getenv('BENCH_MIRROR') === '1';
++$receipts = getenv('BENCH_RECEIPTS') === '1';
+@@ -112,0 +115 @@
++    'mirror_bodies' => $mirror, 'dashboard_receipts' => $receipts,
+@@ -174 +177 @@
+-    foreach ([':bodies', ':attempts', ':leases'] as $suffix) {
++    foreach ([':bodies', ':attempts', ':leases', ':mirror', ':receipts', ':receipt-due'] as $suffix) {
+@@ -211,0 +215,6 @@
++}
++if ($redis->hlen($key.':mirror') !== ($mirror ? $n : 0)) {
++    throw new RuntimeException('Unexpected number of backup bodies');
++}
++if (! $stock && $queue->getConfig()['dashboard_receipts'] !== $receipts) {
++    throw new RuntimeException('Unexpected receipt setting');
+@@ -260 +269 @@
+-echo json_encode(compact('mode', 'codec', 'kind', 'size', 'n', 'repeat', 'monitored', 'compressed',
++echo json_encode(compact('mode', 'mirror', 'receipts', 'codec', 'kind', 'size', 'n', 'repeat', 'monitored', 'compressed',

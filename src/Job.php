@@ -2,8 +2,15 @@
 
 namespace IdQueue;
 
+use Illuminate\Bus\Batchable;
+use Illuminate\Bus\BatchRepository;
 use Illuminate\Container\Container;
+use Illuminate\Contracts\Events\Dispatcher;
+use Illuminate\Queue\Events\JobFailed;
 use Illuminate\Queue\Jobs\RedisJob;
+use Illuminate\Queue\ManuallyFailedException;
+use Illuminate\Queue\TimeoutExceededException;
+use Throwable;
 
 final class Job extends RedisJob
 {
@@ -21,6 +28,64 @@ final class Job extends RedisJob
         // Reuse Laravel's job lifecycle. Materialize JSON only for callers that ask for it.
         $this->decoded = $data;
         parent::__construct($container, $redis, null, null, $connection, $queue);
+    }
+
+    /**
+     * Laravel's Job::fail() dispatches JobFailed even if delete() did not
+     * remove the reservation. Only the worker that won the Redis ACK can
+     * run failure hooks, release unique locks or write a failed-job record.
+     */
+    public function fail($e = null)
+    {
+        $this->markAsFailed();
+
+        if ($this->isDeleted()) {
+            return;
+        }
+
+        if ($e instanceof TimeoutExceededException) {
+            $this->rollBackTimedOutJob($e);
+        }
+
+        try {
+            $this->delete();
+            if ($this->acknowledged) {
+                $this->failed($e);
+            }
+        } finally {
+            if ($this->acknowledged) {
+                $this->resolve(Dispatcher::class)->dispatch(new JobFailed(
+                    $this->getConnectionName(), $this, $e ?? new ManuallyFailedException
+                ));
+            }
+        }
+    }
+
+    /** Preserve framework timeout cleanup before the failed-job provider writes. */
+    private function rollBackTimedOutJob(TimeoutExceededException $e): void
+    {
+        $command = $this->payload()['data']['commandName'] ?? null;
+        if ($command && in_array(Batchable::class, class_uses_recursive($command), true)) {
+            $batches = $this->resolve(BatchRepository::class);
+            try {
+                $batches->rollBack();
+            } catch (Throwable) {
+                // As in Laravel, continue logging even if no batch transaction exists.
+            }
+        }
+
+        if ($this->shouldRollBackDatabaseTransaction($e)) {
+            $database = $this->container['config']['queue.failed.database'];
+            $this->container['db']->connection($database)->rollBack(0);
+        }
+    }
+
+    public function forgetFailureReceipt(): void
+    {
+        if ($this->redis->getConfig()['dashboard_receipts'] ?? false) {
+            (new DashboardReceipts($this->redis->getConnection(), $this->redis->getQueue($this->queue)))
+                ->forget($this->member);
+        }
     }
 
     public function payload()

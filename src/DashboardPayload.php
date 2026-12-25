@@ -12,6 +12,7 @@ final class DashboardPayload extends JobPayload
         public readonly string $connectionName,
         public readonly string $queueName,
         private readonly ?string $frame = null,
+        public readonly bool $rawDispatch = false,
     ) {
         $this->value = $original->value;
         $this->decoded = $original->decoded;

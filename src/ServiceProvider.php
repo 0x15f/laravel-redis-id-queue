@@ -4,6 +4,8 @@ namespace IdQueue;
 
 use Illuminate\Queue\Connectors\ConnectorInterface;
 use Illuminate\Queue\QueueManager;
+use Illuminate\Redis\Connections\Connection;
+use Illuminate\Support\ConfigurationUrlParser;
 use Illuminate\Support\ServiceProvider as Provider;
 use InvalidArgumentException;
 
@@ -14,18 +16,61 @@ final class ServiceProvider extends Provider
         $this->mergeConfigFrom(__DIR__.'/../config/id-queue.php', 'id-queue');
     }
 
-    public static function validateTransport($transport): void
+    public static function validateTransport(Connection $transport, bool $dashboard = false): void
     {
-        if ($transport->isCluster()) {
-            throw new InvalidArgumentException('ID queues currently support standalone Redis only.');
-        }
-
         $client = $transport->client();
-        if ($client instanceof \Redis && (
+        if (($client instanceof \Redis || $client instanceof \RedisCluster) && (
             $client->getOption(\Redis::OPT_SERIALIZER) !== \Redis::SERIALIZER_NONE
             || (defined('Redis::OPT_COMPRESSION') && $client->getOption(\Redis::OPT_COMPRESSION) !== \Redis::COMPRESSION_NONE)
         )) {
             throw new InvalidArgumentException('Use a Redis connection without client compression or serialization. Set the queue codec instead.');
+        }
+
+        if (! $transport->isCluster()) {
+            return;
+        }
+
+        self::validateClusterDatabase($transport->getName());
+
+        if ($client instanceof \RedisCluster) {
+            $prefix = (string) $client->getOption(\Redis::OPT_PREFIX);
+        } elseif ($client instanceof \Predis\Client && $client->getConnection() instanceof \Predis\Connection\Cluster\RedisCluster) {
+            // Retrying a disconnected write could enqueue a second copy.
+            $client->getConnection()->setRetryLimit(0);
+            $prefix = (string) $client->getOptions()->prefix?->getPrefix();
+        } else {
+            throw new InvalidArgumentException('Use native Redis Cluster with PhpRedis or Predis and the redis cluster strategy.');
+        }
+
+        // Queue keys supply their own tag. Horizon scripts instead rely on a
+        // common prefix because their keys include unrelated job IDs and indexes.
+        if (($dashboard || str_contains($prefix, '{')) && ! Connection::hasHashTag($prefix)) {
+            throw new InvalidArgumentException($dashboard
+                ? 'The Horizon Redis Cluster prefix needs a non-empty hash tag, e.g. {horizon}:'
+                : 'Use a queue prefix without braces or with a valid Redis Cluster hash tag.');
+        }
+    }
+
+    private static function validateClusterDatabase(?string $name): void
+    {
+        // PhpRedis silently drops database numbers from cluster seeds.
+        $config = config('database.redis', []);
+        $cluster = $config['clusters'][$name] ?? [];
+        $parser = new ConfigurationUrlParser;
+        $options = array_merge(
+            $config['options'] ?? [],
+            $config['clusters']['options'] ?? [],
+            $parser->parseConfiguration($cluster['options'] ?? []),
+        );
+        unset($cluster['options']);
+
+        foreach (array_merge($cluster, [$options]) as $entry) {
+            $entry = $parser->parseConfiguration($entry);
+            foreach ([$entry['database'] ?? 0, $entry['parameters']['database'] ?? 0] as $database) {
+                if ((string) $database !== '0') {
+                    throw new InvalidArgumentException('Redis Cluster only supports database 0.');
+                }
+            }
         }
     }
 
@@ -35,8 +80,10 @@ final class ServiceProvider extends Provider
             throw new InvalidArgumentException('ID_QUEUE_DASHBOARD must be false, read or true.');
         }
 
-        if (config('id-queue.dashboard') && class_exists(\Laravel\Horizon\Repositories\RedisJobRepository::class)) {
+        if (class_exists(\Laravel\Horizon\Repositories\RedisJobRepository::class)) {
             $this->app->bind(\Laravel\Horizon\Listeners\MarshalFailedEvent::class, HorizonFailure::class);
+        }
+        if (config('id-queue.dashboard') && class_exists(\Laravel\Horizon\Repositories\RedisJobRepository::class)) {
             if (config('id-queue.dashboard') === true) {
                 $this->app->bind(\Laravel\Horizon\Listeners\UpdateJobMetrics::class, HorizonMetrics::class);
                 $this->app->extend(\Laravel\Horizon\Contracts\TagRepository::class, function ($tags) {
@@ -47,10 +94,23 @@ final class ServiceProvider extends Provider
             }
 
             $this->app->singleton(\Laravel\Horizon\Contracts\JobRepository::class, function ($app) {
-                self::validateTransport($app['redis']->connection('horizon'));
+                self::validateTransport($app['redis']->connection('horizon'), true);
 
                 return new DashboardRepository($app['redis']);
             });
+        }
+
+        if ($this->app->runningInConsole()) {
+            $this->commands([Console\CheckQueue::class]);
+        }
+        // Horizon normally purges history before invoking the driver's clear().
+        foreach (config('queue.connections', []) as $options) {
+            if (in_array($options['driver'] ?? null, ['redis-id', 'horizon-id'], true)
+                && ($options['migration'] ?? 'off') !== 'off'
+                && class_exists(\Laravel\Horizon\Console\ClearCommand::class)) {
+                $this->app->bind(\Laravel\Horizon\Console\ClearCommand::class, Console\ClearHorizonQueue::class);
+                break;
+            }
         }
 
         foreach (['redis-id', 'horizon-id'] as $driver) {
@@ -60,6 +120,21 @@ final class ServiceProvider extends Provider
                     if ($config['driver'] === 'horizon-id' && ! class_exists(\Laravel\Horizon\JobPayload::class)) {
                         throw new InvalidArgumentException('The horizon-id connector requires laravel/horizon.');
                     }
+
+                    if (! empty($config['dashboard_receipts']) &&
+                        ($config['driver'] !== 'horizon-id' || config('id-queue.dashboard') !== true)) {
+                        throw new InvalidArgumentException('Dashboard receipts require horizon-id and ID_QUEUE_DASHBOARD=true.');
+                    }
+
+                    foreach (['retry_after', 'block_for', 'migration_batch_size'] as $option) {
+                        if (isset($config[$option]) && ! filter_var($config[$option], FILTER_VALIDATE_INT, [
+                            'options' => ['min_range' => 1],
+                        ])) {
+                            throw new InvalidArgumentException("$option must be a positive integer when set.");
+                        }
+                    }
+
+                    Codec::assertAvailable($config['required_codecs'] ?? []);
 
                     $transport = app('redis')->connection($config['connection'] ?? 'default');
                     ServiceProvider::validateTransport($transport);

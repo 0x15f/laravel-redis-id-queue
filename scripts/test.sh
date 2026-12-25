@@ -26,6 +26,10 @@ if (!defined("Redis::COMPRESSION_ZSTD") || !method_exists(Redis::class, "_compre
 }
 '
 php tests/codec.php
+php tests/required-codecs.php
+php -n tests/required-codecs.php missing
+php -n tests/required-codecs.php broken
+php -d disable_functions=lz4_uncompress_raw tests/required-codecs.php decoder
 php tests/missing-codec.php
 php -n tests/missing-codec.php
 php -n tests/missing-codec.php configure
@@ -33,6 +37,10 @@ php -d disable_functions=lz4_compress_raw,lz4_uncompress_raw tests/missing-codec
 for client in phpredis predis; do
     REDIS_CLIENT="$client" php tests/integration.php "$horizon"
     REDIS_CLIENT="$client" php tests/dashboard.php "$horizon"
+    for test in migration deduplication recovery receipts transition-safety stale-failure; do
+        REDIS_CLIENT="$client" php "tests/$test.php" "$horizon"
+    done
+    REDIS_CLIENT="$client" php tests/stale-failure.php "$horizon" compact
 done
 php tests/operations.php "$horizon"
 php -d disable_functions=lz4_uncompress_raw tests/defer.php "$horizon"

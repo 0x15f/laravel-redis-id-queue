@@ -14,6 +14,15 @@ final class HorizonFailure extends MarshalFailedEvent
             return;
         }
 
-        parent::handle($event);
+        if (! $event->job instanceof Job) {
+            parent::handle($event);
+            return;
+        }
+
+        $job = $event->job;
+        $failed = new \Laravel\Horizon\Events\JobFailed($event->exception, $job, $job->getReservedJob());
+        $failed->payload = new DashboardPayload($failed->payload, $event->connectionName, $job->getQueue());
+        $this->events->dispatch($failed->connection($event->connectionName)->queue($job->getQueue()));
+        $job->forgetFailureReceipt();
     }
 }

@@ -6,7 +6,9 @@ namespace IdQueue;
 
 use Illuminate\Redis\Connections\Connection;
 use InvalidArgumentException;
+use LengthException;
 use RuntimeException;
+use UnexpectedValueException;
 
 /**
  * The ready list and sorted sets hold internal IDs only. The immutable job
@@ -15,8 +17,11 @@ use RuntimeException;
  */
 final class Store
 {
-    public function __construct(private Connection $redis, private string $base)
-    {
+    public function __construct(
+        private Connection $redis,
+        private string $base,
+        private bool $mirrorBodies = false,
+    ) {
     }
 
     private function run(string $script, int $keys, mixed ...$args): mixed
@@ -29,20 +34,32 @@ final class Store
     {
         return (bool) $this->run(<<<'LUA'
 if redis.call('hget', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
-if redis.call('zrem', KEYS[2], ARGV[1]) == 0 then return 0 end
-redis.call('hdel', KEYS[1], ARGV[1])
+if not redis.call('zscore', KEYS[2], ARGV[1]) then return 0 end
+-- Lua errors do not roll back prior writes. Check the destination before
+-- changing attempts, then remove the lease only after the job is delayed.
+redis.call('zscore', KEYS[3], ARGV[1])
 redis.call('hincrby', KEYS[4], ARGV[1], -1)
 redis.call('zadd', KEYS[3], ARGV[3], ARGV[1])
+redis.call('zrem', KEYS[2], ARGV[1])
+redis.call('hdel', KEYS[1], ARGV[1])
 return 1
 LUA, 4, $this->base.':leases', $this->base.':reserved', $this->base.':delayed',
             $this->base.':attempts', $id, $token, $availableAt);
     }
 
-
     public function push(string $id, string $body, int $attempts, ?int $availableAt): void
     {
         $added = $this->run(<<<'LUA'
+-- Check index types before writing the body. A rejected push can be retried.
+if ARGV[4] == '' then
+    redis.call('llen', KEYS[3])
+    redis.call('llen', KEYS[4])
+else
+    redis.call('zcard', KEYS[3])
+end
+if redis.call('hexists', KEYS[2], ARGV[1]) == 1 or redis.call('hexists', KEYS[5], ARGV[1]) == 1 then return 0 end
 if redis.call('hsetnx', KEYS[1], ARGV[1], ARGV[2]) == 0 then return 0 end
+if ARGV[5] == '1' then redis.call('hset', KEYS[5], ARGV[1], ARGV[2]) end
 redis.call('hset', KEYS[2], ARGV[1], ARGV[3])
 if ARGV[4] == '' then
     redis.call('rpush', KEYS[3], ARGV[1])
@@ -51,9 +68,9 @@ else
     redis.call('zadd', KEYS[3], ARGV[4], ARGV[1])
 end
 return 1
-LUA, 4, $this->base.':bodies', $this->base.':attempts',
+LUA, 5, $this->base.':bodies', $this->base.':attempts',
             $availableAt === null ? $this->base : $this->base.':delayed', $this->base.':notify',
-            $id, $body, $attempts, (string) $availableAt);
+            $this->base.':mirror', $id, $body, $attempts, (string) $availableAt, (int) $this->mirrorBodies);
 
         if (! $added) {
             throw new RuntimeException('Unable to insert job with a unique queue ID.');
@@ -66,33 +83,110 @@ LUA, 4, $this->base.':bodies', $this->base.':attempts',
         $item = $this->run(<<<'LUA'
 local id = redis.call('lindex', KEYS[1], 0)
 if not id then return nil end
+local notified = redis.call('llen', KEYS[6])
+redis.call('zcard', KEYS[4])
+redis.call('hlen', KEYS[5])
+redis.call('hlen', KEYS[3])
 local body = redis.call('hget', KEYS[2], id)
-if not body then return redis.error_reply('Missing queued body') end
-local attempts = redis.call('hincrby', KEYS[3], id, 1)
-redis.call('zadd', KEYS[4], ARGV[2], id)
-redis.call('hset', KEYS[5], id, ARGV[1])
+if not body then
+    body = redis.call('hget', KEYS[7], id)
+    if body then redis.call('hset', KEYS[2], id, body) end
+elseif ARGV[3] == '1' then
+    redis.call('hsetnx', KEYS[7], id, body)
+end
+local result
+if body then
+    local attempts = redis.call('hincrby', KEYS[3], id, 1)
+    redis.call('zadd', KEYS[4], ARGV[2], id)
+    redis.call('hset', KEYS[5], id, ARGV[1])
+    result = {id, body, attempts - 1}
+else
+    -- A missing body must not block every subsequent job.
+    redis.call('hset', KEYS[8], id, '')
+    redis.call('hdel', KEYS[3], id)
+    result = {id}
+end
 redis.call('lpop', KEYS[1])
-if redis.call('llen', KEYS[6]) > redis.call('llen', KEYS[1]) then
+if notified > redis.call('llen', KEYS[1]) then
     redis.call('lpop', KEYS[6])
 end
-return {id, body, attempts - 1}
-LUA, 6, $this->base, $this->base.':bodies', $this->base.':attempts',
-            $this->base.':reserved', $this->base.':leases', $this->base.':notify', $token, $deadline);
+return result
+LUA, 8, $this->base, $this->base.':bodies', $this->base.':attempts',
+            $this->base.':reserved', $this->base.':leases', $this->base.':notify',
+            $this->base.':mirror', $this->base.':quarantine', $token, $deadline, (int) $this->mirrorBodies);
+
+        if ($item && count($item) === 1) {
+            throw new UnexpectedValueException("Missing queue body for {$item[0]}. ID moved to quarantine.");
+        }
 
         return $item ? [$item[0], $item[1], (int) $item[2]] : null;
     }
 
-    public function ack(string $id, string $token): bool
+    /** Fall back only for invalid frames. A missing extension still defers the job. */
+    public function decode(Codec $codec, string $id, string $token, string $body): array
     {
-        return (bool) $this->run(<<<'LUA'
+        try {
+            return $codec->decode($body);
+        } catch (UnexpectedValueException|LengthException $error) {
+            $backup = $this->redis->hget($this->base.':mirror', $id);
+            if (! is_string($backup) || $backup === $body) {
+                throw $error;
+            }
+
+            $payload = $codec->decode($backup);
+            $restored = $this->run(<<<'LUA'
 if redis.call('hget', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
+redis.call('hset', KEYS[2], ARGV[1], ARGV[3])
+return 1
+LUA, 2, $this->base.':leases', $this->base.':bodies', $id, $token, $backup);
+            if (! $restored) {
+                throw new RuntimeException('Reservation changed during queue body repair.');
+            }
+
+            return $payload;
+        }
+    }
+
+    public function ack(string $id, string $token, ?string $receipt = null, int $due = 0): bool
+    {
+        $keys = [
+            $this->base.':leases', $this->base.':reserved', $this->base.':bodies',
+            $this->base.':attempts', $this->base.':mirror',
+        ];
+        $args = [$id, $token];
+        if ($receipt !== null && $receipt !== '') {
+            $keys[] = $this->base.':receipts';
+            $keys[] = $this->base.':receipt-due';
+            $args[] = $receipt;
+            $args[] = $due;
+        }
+
+        $result = $this->run(<<<'LUA'
+if redis.call('hget', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
+redis.call('hlen', KEYS[3])
+redis.call('hlen', KEYS[4])
+redis.call('hlen', KEYS[5])
+if ARGV[3] then
+    if not redis.call('zscore', KEYS[2], ARGV[1]) then return 0 end
+    redis.call('zcard', KEYS[7])
+    local body = redis.call('hget', KEYS[3], ARGV[1]) or redis.call('hget', KEYS[5], ARGV[1])
+    if not body then return -1 end
+    redis.call('hset', KEYS[6], ARGV[1], ARGV[3] .. body)
+    redis.call('zadd', KEYS[7], ARGV[4], ARGV[1])
+end
 if redis.call('zrem', KEYS[2], ARGV[1]) == 0 then return 0 end
 redis.call('hdel', KEYS[1], ARGV[1])
 redis.call('hdel', KEYS[3], ARGV[1])
 redis.call('hdel', KEYS[4], ARGV[1])
+redis.call('hdel', KEYS[5], ARGV[1])
 return 1
-LUA, 4, $this->base.':leases', $this->base.':reserved',
-            $this->base.':bodies', $this->base.':attempts', $id, $token);
+LUA, count($keys), ...$keys, ...$args);
+
+        if ($result === -1) {
+            throw new RuntimeException("Missing queue body for {$id}. Cannot save a completion receipt.");
+        }
+
+        return (bool) $result;
     }
 
     /** Isolate an unreadable body for manual recovery, outside queue clear(). */
@@ -102,23 +196,27 @@ LUA, 4, $this->base.':leases', $this->base.':reserved',
 if redis.call('hget', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
 local body = redis.call('hget', KEYS[3], ARGV[1])
 if not body or not redis.call('zscore', KEYS[2], ARGV[1]) then return 0 end
+redis.call('hlen', KEYS[4])
+redis.call('hlen', KEYS[6])
 redis.call('hset', KEYS[5], ARGV[1], body)
 redis.call('zrem', KEYS[2], ARGV[1])
 redis.call('hdel', KEYS[1], ARGV[1])
 redis.call('hdel', KEYS[3], ARGV[1])
 redis.call('hdel', KEYS[4], ARGV[1])
+redis.call('hdel', KEYS[6], ARGV[1])
 return 1
-LUA, 5, $this->base.':leases', $this->base.':reserved', $this->base.':bodies',
-            $this->base.':attempts', $this->base.':quarantine', $id, $token);
+LUA, 6, $this->base.':leases', $this->base.':reserved', $this->base.':bodies',
+            $this->base.':attempts', $this->base.':quarantine', $this->base.':mirror', $id, $token);
     }
 
     public function release(string $id, string $token, int $availableAt): bool
     {
         return (bool) $this->run(<<<'LUA'
 if redis.call('hget', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
-if redis.call('zrem', KEYS[2], ARGV[1]) == 0 then return 0 end
-redis.call('hdel', KEYS[1], ARGV[1])
+if not redis.call('zscore', KEYS[2], ARGV[1]) then return 0 end
 redis.call('zadd', KEYS[3], ARGV[3], ARGV[1])
+redis.call('zrem', KEYS[2], ARGV[1])
+redis.call('hdel', KEYS[1], ARGV[1])
 return 1
 LUA, 3, $this->base.':leases', $this->base.':reserved', $this->base.':delayed',
             $id, $token, $availableAt);
@@ -136,22 +234,49 @@ LUA, 3, $this->base.':leases', $this->base.':reserved', $this->base.':delayed',
         }
 
         return $this->run(<<<'LUA'
-local moved = {}
+local moved, due = {}, {}
 for i = 1, 2 do
-    local ids = redis.call('zrangebyscore', KEYS[i], '-inf', ARGV[1], 'limit', 0, ARGV[2])
-    for _, id in ipairs(ids) do
+    due[i] = redis.call('zrangebyscore', KEYS[i], '-inf', ARGV[1], 'limit', 0, ARGV[2])
+end
+if #due[1] + #due[2] == 0 then return moved end
+-- Preflight both destinations before moving the first item in either batch.
+redis.call('llen', KEYS[6])
+redis.call('llen', KEYS[7])
+if #due[2] > 0 then redis.call('hlen', KEYS[5]) end
+if ARGV[3] == '1' then
+    redis.call('hlen', KEYS[3])
+    redis.call('hlen', KEYS[4])
+    redis.call('hlen', KEYS[8])
+end
+-- Each source gets its own budget, so a delayed backlog cannot starve
+-- expired leases. Let one oversized job through per source to ensure progress.
+for i = 1, 2 do
+    local bytes = 0
+    for _, id in ipairs(due[i]) do
         if ARGV[3] == '1' then
-            moved[#moved + 1] = {redis.call('hget', KEYS[3], id), tonumber(redis.call('hget', KEYS[4], id))}
+            local body = redis.call('hget', KEYS[3], id) or redis.call('hget', KEYS[8], id)
+            if body then
+                local size = #body
+                if size >= 12 and string.sub(body, 1, 2) == 'IQ' then
+                    -- The v1 frame stores its uncompressed length as a big-endian uint32.
+                    local a, b, c, d = string.byte(body, 5, 8)
+                    size = math.max(size, ((a * 256 + b) * 256 + c) * 256 + d)
+                end
+                if bytes > 0 and bytes + size > 2097152 then break end
+                bytes = bytes + size
+                moved[#moved + 1] = {body, tonumber(redis.call('hget', KEYS[4], id)) or 0}
+            end
         end
-        if i == 2 then redis.call('hdel', KEYS[5], id) end
-        redis.call('zrem', KEYS[i], id)
         redis.call('rpush', KEYS[6], id)
+        redis.call('zrem', KEYS[i], id)
+        if i == 2 then redis.call('hdel', KEYS[5], id) end
         redis.call('rpush', KEYS[7], 1)
     end
 end
 return moved
-LUA, 7, $this->base.':delayed', $this->base.':reserved', $this->base.':bodies',
-            $this->base.':attempts', $this->base.':leases', $this->base, $this->base.':notify', $now, $limit, (int) $withBodies);
+LUA, 8, $this->base.':delayed', $this->base.':reserved', $this->base.':bodies',
+            $this->base.':attempts', $this->base.':leases', $this->base, $this->base.':notify',
+            $this->base.':mirror', $now, $limit, (int) $withBodies);
     }
 
     /** @return array{int, int, int} Pending, delayed and reserved. */
@@ -165,11 +290,11 @@ LUA, 3, $this->base, $this->base.':delayed', $this->base.':reserved');
     public function clear(): int
     {
         return $this->run(<<<'LUA'
-local count = redis.call('hlen', KEYS[4])
+local count = redis.call('llen', KEYS[1]) + redis.call('zcard', KEYS[2]) + redis.call('zcard', KEYS[3])
 redis.call('del', unpack(KEYS))
 return count
-LUA, 7, $this->base, $this->base.':delayed', $this->base.':reserved',
-            $this->base.':bodies', $this->base.':attempts', $this->base.':leases', $this->base.':notify');
+LUA, 8, $this->base, $this->base.':delayed', $this->base.':reserved',
+            $this->base.':bodies', $this->base.':attempts', $this->base.':leases', $this->base.':notify', $this->base.':mirror');
     }
 
     /** @return list<array{string, int}> */
@@ -184,18 +309,19 @@ LUA, 7, $this->base, $this->base.':delayed', $this->base.':reserved',
         return $this->run(<<<'LUA'
 local rows = {}
 for _, id in ipairs(redis.call(ARGV[1], KEYS[1], 0, -1)) do
-    rows[#rows + 1] = {redis.call('hget', KEYS[2], id), tonumber(redis.call('hget', KEYS[3], id))}
+    local body = redis.call('hget', KEYS[2], id) or redis.call('hget', KEYS[4], id)
+    rows[#rows + 1] = {body or '', tonumber(redis.call('hget', KEYS[3], id))}
 end
 return rows
-LUA, 3, $key, $this->base.':bodies', $this->base.':attempts', $command);
+LUA, 4, $key, $this->base.':bodies', $this->base.':attempts', $this->base.':mirror', $command);
     }
 
     public function oldest(): ?string
     {
         $body = $this->run(<<<'LUA'
 local id = redis.call('lindex', KEYS[1], 0)
-if id then return redis.call('hget', KEYS[2], id) end
-LUA, 2, $this->base, $this->base.':bodies');
+if id then return redis.call('hget', KEYS[2], id) or redis.call('hget', KEYS[3], id) end
+LUA, 3, $this->base, $this->base.':bodies', $this->base.':mirror');
 
         return is_string($body) ? $body : null;
     }

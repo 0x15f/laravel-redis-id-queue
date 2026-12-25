@@ -29,6 +29,12 @@ final class DashboardRepository extends RedisJobRepository
             && config("queue.connections.$connection.driver") === 'horizon-id';
     }
 
+    private function legacyEvent($connection, ?JobPayload $payload): bool
+    {
+        return ! $payload instanceof DashboardPayload
+            && config("queue.connections.$connection.migration", 'off') !== 'off';
+    }
+
     private function frame($connection, JobPayload $payload): string
     {
         if ($payload instanceof DashboardPayload && $payload->frame() !== null) {
@@ -53,20 +59,31 @@ final class DashboardRepository extends RedisJobRepository
 
     public function pushed($connection, $queue, JobPayload $payload)
     {
-        if (! $this->enabled($connection)) {
+        if ($this->legacyEvent($connection, $payload) || ! $this->enabled($connection)) {
             return parent::pushed($connection, $queue, $payload);
         }
 
+        $keys = [$payload->id(), 'recent_jobs', 'pending_jobs'];
+        if ($payload instanceof DashboardPayload && $payload->rawDispatch) {
+            array_push($keys, 'failed_jobs', 'recent_failed_jobs', 'completed_jobs', 'silenced_jobs', 'monitored_jobs');
+        }
+
         Script::run($this->connection(), <<<'LUA'
+if #KEYS > 3 then
+    for i = 4, #KEYS do redis.call('zrem', KEYS[i], ARGV[1]) end
+    redis.call('hdel', KEYS[1], 'status', 'failed_at', 'exception', 'context', 'completed_at', 'reserved_at', 'delay')
+end
+if ARGV[9] == '1' and redis.call('hexists', KEYS[1], 'status') == 1 then return 0 end
 redis.call('zadd', KEYS[2], -ARGV[2], ARGV[1])
 redis.call('zadd', KEYS[3], -ARGV[2], ARGV[1])
 redis.call('hset', KEYS[1], 'id', ARGV[1], 'connection', ARGV[3], 'queue', ARGV[4],
     'name', ARGV[5], 'status', 'pending', 'payload', ARGV[6], 'iq_attempts', ARGV[7],
-    'created_at', ARGV[2], 'updated_at', ARGV[2])
+    'created_at', ARGV[2], 'updated_at', ARGV[2], 'iq_pushed', ARGV[10])
 return redis.call('expireat', KEYS[1], ARGV[8])
-LUA, 3, $payload->id(), 'recent_jobs', 'pending_jobs', $payload->id(), $this->timestamp(),
+LUA, count($keys), ...array_merge($keys, [$payload->id(), $this->timestamp(),
             $connection, $queue, $payload->displayName(), $this->frame($connection, $payload),
-            $payload->decoded['attempts'] ?? 0, $this->expires($this->pendingJobExpires));
+            $payload->decoded['attempts'] ?? 0, $this->expires($this->pendingJobExpires),
+            config("queue.connections.$connection.dashboard_receipts") ? '1' : '0', $payload->decoded['pushedAt'] ?? '']));
     }
 
     /**
@@ -128,7 +145,7 @@ LUA, count($keys), ...$keys, ...$args);
 
     public function reserved($connection, $queue, JobPayload $payload)
     {
-        if (! $this->enabled($connection)) {
+        if ($this->legacyEvent($connection, $payload) || ! $this->enabled($connection)) {
             return parent::reserved($connection, $queue, $payload);
         }
 
@@ -137,7 +154,7 @@ LUA, count($keys), ...$keys, ...$args);
 
     public function released($connection, $queue, JobPayload $payload, $delay = 0)
     {
-        if (! $this->enabled($connection)) {
+        if ($this->legacyEvent($connection, $payload) || ! $this->enabled($connection)) {
             return parent::released($connection, $queue, $payload, $delay);
         }
 
@@ -146,7 +163,7 @@ LUA, count($keys), ...$keys, ...$args);
 
     public function migrated($connection, $queue, Collection $payloads)
     {
-        if (! $this->enabled($connection)) {
+        if ($this->legacyEvent($connection, $payloads->first()) || ! $this->enabled($connection)) {
             return parent::migrated($connection, $queue, $payloads);
         }
 
@@ -174,7 +191,7 @@ LUA, count($keys), ...$keys, ...$args);
 
     public function remember($connection, $queue, JobPayload $payload)
     {
-        if (! $this->enabled($connection)) {
+        if ($this->legacyEvent($connection, $payload) || ! $this->enabled($connection)) {
             return parent::remember($connection, $queue, $payload);
         }
 
@@ -183,7 +200,7 @@ LUA, count($keys), ...$keys, ...$args);
 
     public function failed($exception, $connection, $queue, JobPayload $payload)
     {
-        if (! $this->enabled($connection)) {
+        if ($this->legacyEvent($connection, $payload) || ! $this->enabled($connection)) {
             return parent::failed($exception, $connection, $queue, $payload);
         }
 
@@ -205,15 +222,19 @@ LUA, count($keys), ...$keys, ...$args);
                 ? (string) json_encode($exception->context()) : '');
         }
 
+        $args = array_pad($args, 7, '');
+        $args[] = $payload->decoded['pushedAt'] ?? '';
         $script = <<<'LUA'
+local pushed = redis.call('hget', KEYS[1], 'iq_pushed')
+if pushed and pushed ~= '' and ARGV[8] ~= '' and pushed ~= ARGV[8] then return 0 end
 local status = redis.call('hget', KEYS[1], 'status')
 local previous = tonumber(redis.call('hget', KEYS[1], 'iq_attempts')) or -1
 if previous > tonumber(ARGV[3]) or status == 'failed'
     or (status == 'completed' and ARGV[5] ~= 'monitored_jobs') then return 0 end
 if previous < 0 or redis.call('hexists', KEYS[1], 'payload') == 0 or redis.call('hexists', KEYS[1], 'id') == 0 then
-    if not ARGV[8] then return -1 end
-    redis.call('hset', KEYS[1], 'id', ARGV[1], 'connection', ARGV[8], 'queue', ARGV[9],
-        'name', ARGV[10], 'payload', ARGV[11], 'created_at', ARGV[2])
+    if not ARGV[9] then return -1 end
+    redis.call('hset', KEYS[1], 'id', ARGV[1], 'connection', ARGV[9], 'queue', ARGV[10],
+        'name', ARGV[11], 'payload', ARGV[12], 'created_at', ARGV[2], 'iq_pushed', ARGV[8])
 end
 redis.call('zadd', KEYS[2], -ARGV[2], ARGV[1])
 redis.call('zrem', KEYS[3], ARGV[1])
@@ -232,7 +253,6 @@ return 1
 LUA;
         $result = Script::run($this->connection(), $script, count($keys), ...$keys, ...$args);
         if ($result === -1) {
-            $args = array_pad($args, 7, '');
             array_push($args, $connection, $queue, $payload->displayName(), $this->frame($connection, $payload));
             $result = Script::run($this->connection(), $script, count($keys), ...$keys, ...$args);
         }
@@ -240,14 +260,22 @@ LUA;
         return $result === 1;
     }
 
+    public function reconcileRetry(JobPayload $payload, bool $failed): void
+    {
+        if ($payload->isRetry()) {
+            $this->updateRetryInformationOnParent($payload, $failed);
+        }
+    }
+
     public function getJobs(array $ids, $indexFrom = 0)
     {
-        return parent::getJobs($ids, $indexFrom)->each(fn ($job) => $this->expand($job));
+        return ClusterRecovery::run($this->connection(), fn () => parent::getJobs($ids, $indexFrom), true)
+            ->each(fn ($job) => $this->expand($job));
     }
 
     public function findFailed($id)
     {
-        $job = parent::findFailed($id);
+        $job = ClusterRecovery::run($this->connection(), fn () => parent::findFailed($id), true);
 
         return $job ? $this->expand($job) : null;
     }

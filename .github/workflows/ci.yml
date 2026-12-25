@@ -51,3 +51,14 @@ jobs:
         env:
           BENCH_DISPOSABLE_REDIS_PORT: '16384'
         run: bash scripts/test.sh .horizon
+      - name: Check native Redis Cluster and JSON migration
+        env:
+          REDIS_PORT: '16382'
+        run: |
+          timeout 60 sh scripts/cluster.sh
+          for client in phpredis predis; do
+            REDIS_CLIENT="$client" php tests/cluster.php .horizon
+            REDIS_CLIENT="$client" php tests/migration.php .horizon --cluster
+          done
+      - name: Promote replicas and reconnect workers
+        run: timeout 180 sh scripts/failover.sh .horizon

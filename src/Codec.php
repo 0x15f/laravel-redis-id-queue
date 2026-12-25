@@ -29,6 +29,36 @@ final class Codec
         }
     }
 
+    /**
+     * Verify every format that a worker may encounter before reserving jobs.
+     *
+     * @param  list<string>  $codecs
+     */
+    public static function assertAvailable(array $codecs): void
+    {
+        if (! array_is_list($codecs)) {
+            throw new InvalidArgumentException('required_codecs must be a list of queue codecs.');
+        }
+
+        foreach ($codecs as $name) {
+            if (! in_array($name, self::CODECS, true)) {
+                throw new InvalidArgumentException('Each entry in required_codecs must be zstd, lz4 or none.');
+            }
+
+            try {
+                $codec = new self($name, 0);
+                $probe = ['body' => str_repeat("probe\x00\xff", 256)];
+                $frame = $codec->encode($probe);
+
+                if (self::compression($frame) !== $name || $codec->decode($frame) !== $probe) {
+                    throw new RuntimeException('The compression round trip failed.');
+                }
+            } catch (\Throwable $e) {
+                throw new RuntimeException("Required queue codec [$name] is unavailable. ".$e->getMessage(), 0, $e);
+            }
+        }
+    }
+
     public function encode(array $payload): string
     {
         self::validate($payload);
