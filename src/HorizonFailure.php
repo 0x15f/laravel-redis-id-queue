@@ -20,9 +20,10 @@ final class HorizonFailure extends MarshalFailedEvent
         }
 
         $job = $event->job;
+        $name = $job->reservationQueue ?? $job->getQueue();
         $failed = new \Laravel\Horizon\Events\JobFailed($event->exception, $job, $job->getReservedJob());
-        $failed->payload = new DashboardPayload($failed->payload, $event->connectionName, $job->getQueue());
-        $this->events->dispatch($failed->connection($event->connectionName)->queue($job->getQueue()));
+        $failed->payload = new DashboardPayload($failed->payload, $event->connectionName, $name);
+        $this->events->dispatch($failed->connection($event->connectionName)->queue($name));
         $job->forgetFailureReceipt();
     }
 }

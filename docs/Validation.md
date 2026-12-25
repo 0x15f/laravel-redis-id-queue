@@ -4,20 +4,22 @@ These checks used disposable Redis instances, synthetic jobs and clean Laravel a
 
 ## Performance changes after v0.3.0
 
-The [comparison with v0.3.0](Performance.md) covers both Redis clients, plain and encrypted jobs, compact Horizon and no monitored tags. The [polling benchmark](Polling.md) isolates idle workers, ready jobs and the cost of migrating due jobs. Redis permissions must include EVALSHA and EVAL. Applications should treat internal queue members and lease tokens as opaque strings.
+The [comparison with v0.3.0](Dispatch.md) covers both Redis clients, plain and encrypted jobs, compact Horizon and no monitored tags. The [earlier polling benchmark](Polling.md) isolates idle and ready workers. The [current migration test](Due.md) covers delayed jobs and retries. Redis permissions must include EVALSHA and EVAL. Applications should treat internal queue members and lease tokens as opaque strings.
 
 The standalone suites passed on Laravel 12.78, 13.48 and 13.49 with Horizon 5.52.0, plus the 13.48 fixture with the three proposed Horizon changes applied together. This included after-commit and rollback behavior, payload hook normalization, old and new identifiers, migrated event ordering, key rotation, missing decoders and script cache recovery. The three-primary cluster, pressure, planned promotion and forced primary outage tests passed with both clients on the locked 13.48 fixture.
 
-A separate mixed-version test ran one v0.3.0 and one candidate PHP process per Redis client. Each version enqueued an encrypted job. The other version reserved and released it, then the original worker drained the second attempt. Both could read the completed history. This covers the old 32-character queue members and the new 22-character members in both directions.
+The [mixed-version checks](../checks/cross-version.txt) ran one v0.3.0 and one candidate process on each client with pending payload reuse off and on. In 16 cases, each side dispatched an encrypted job with and without a delay. The other version released it and the original worker ran the second attempt. In eight rollback cases a worker failed a delayed encrypted job, Horizon retried it through Laravel JSON and both versions read the completed history after a further release. All 24 cases passed. This covers both 32-character and 22-character queue members.
 
-Mixed deployments also passed with pending payload reuse enabled on the candidate. Tests covered replacement with equal-length bytes, missing records, wrong Redis types, separate connection names, custom prefixes, bodies over 1 MiB and memory pressure. The cluster suite checks that this setting keeps the ordinary cluster insertion path. The [additional workloads](Coverage.md) cover plain queues, monitored tags and encrypted data that did not compress.
+Tests covered replacement with equal-length bytes, missing records, wrong Redis types, separate connection names, custom prefixes, bodies over 1 MiB and memory pressure. The cluster suite checks that this setting keeps the ordinary cluster insertion path. The [additional workloads](Coverage.md) cover plain queues, monitored tags and encrypted data that did not compress.
+
+Both clients passed the 52 cluster history checks, including changing monitoring sets. The disposable Redis pressure harness also checked permission restrictions on tag reads. Forwarding tests on Laravel 13 covered after-commit routing, stale routes, failures and recovery via a [maintenance alias](../OPERATIONS.md#recover-interrupted-horizon-updates).
 
 The [concurrent delivery test](Soak.md) ran four times for 10,000 jobs each. Each run included 5,000 encrypted jobs, 2,000 releases, 588 delayed jobs and one worker killed after reservation. We verified every dashboard record and observed no missing or duplicate recorded effects, outstanding receipts, live timers or leftover queue keys. The forced exit occurred before the handler ran. Handlers still need to tolerate redelivery after a side effect.
 
 | Mirrored bodies | PhpRedis | Predis |
 | --- | --- | --- |
-| Receipts on, reuse off | [Results](../results/perf-soak-phpredis.json) | [Results](../results/perf-soak-predis.json) |
-| Receipts off, reuse on | [Results](../results/reuse-soak-phpredis.json) | [Results](../results/reuse-soak-predis.json) |
+| Receipts on, reuse off | [Results](../results/delivery-0-phpredis.json) | [Results](../results/delivery-0-predis.json) |
+| Receipts off, reuse on | [Results](../results/delivery-1-phpredis.json) | [Results](../results/delivery-1-predis.json) |
 
 Use 10000 as the job count to repeat these runs. The durations include forced exits and ledger writes. Use the paired benchmarks to compare performance.
 

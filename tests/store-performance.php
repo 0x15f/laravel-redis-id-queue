@@ -79,6 +79,42 @@ foreach ($client === 'predis' ? [true, false] : [true] as $exceptions) {
             verify($store->ack($id, 'batch'), 'Batch reservation lost');
         }
 
+        // A plain worker can atomically migrate and reserve, including
+        // expired leases. Ready items still precede the migrated batch.
+        $store->push('one', 'delayed', 0, 30);
+        $store->push('two', 'ready', 0, null);
+        verify($store->poll('p1', 60, 30, 1, false, true) === ['two', 'ready', 0], 'Lost FIFO order');
+        verify($store->poll('p2', 90, 60, 1, false, true) === ['one', 'delayed', 0], 'Skipped delayed item');
+        verify(! $store->ack('two', 'p1') && $store->ack('one', 'p2'), 'Wrong expired lease');
+        verify($store->poll('p3', 90, 60, 1, false, true) === ['two', 'ready', 1], 'Lost prior attempt');
+        verify($store->ack('two', 'p3'), 'Failed plain retry');
+
+        // Redis remains authoritative between the Horizon migration event
+        // and reservation. A same-length replacement must never use the hint.
+        $hint = str_repeat("A\0", 4096);
+        $changed = str_repeat("B\0", 4096);
+        $store->push('fresh', $hint, 2, 30);
+        $store->push('next', $changed, 1, 31);
+        verify($store->poll('m1', 60, 31, 3, true, true) === ['migrated' => [[$hint, 2], [$changed, 1]], 'first' => $hint],
+            'Horizon requires migration before reservation');
+        verify($store->reserve('other', 60) === ['fresh', $hint, 2], 'Other worker missed migrated job');
+        verify($store->reserve('mine', 60, $hint) === ['next', $changed, 1], 'Reused another job after race');
+        verify($store->ack('fresh', 'other') && $store->ack('next', 'mine'), 'Wrong owner');
+        foreach ([$hint, $changed, '0', str_repeat('x', 1048577)] as $current) {
+            $store->push('check', $hint, 0, null);
+            $redis->hset("$base:bodies", 'check', $current);
+            verify($store->reserve('check', 60, $hint) === ['check', $current, 0], 'Stale or truncated body');
+            verify($store->ack('check', 'check'), 'Wrong reservation after hint');
+        }
+        verify($store->reserve('empty', 60, $hint) === null, 'Hint created a job on an empty queue');
+
+        $store->push('ahead', $changed, 0, null);
+        $store->push('behind', $hint, 0, 30);
+        verify($store->poll('worker', 60, 30, 1, true, true) === ['migrated' => [[$hint, 0]]], 'Hint behind ready jobs');
+        foreach (['ahead', 'behind'] as $id) {
+            verify($store->reserve('worker', 60)[0] === $id && $store->ack($id, 'worker'), 'Job reordered');
+        }
+
         $store->push('broken', 'missing', 0, null);
         $redis->hdel($base.':bodies', 'broken');
         $redis->hdel($base.':mirror', 'broken');

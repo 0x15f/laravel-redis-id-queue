@@ -101,6 +101,22 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
     app('queue.worker')->runNextJob($driver, $route, new WorkerOptions(sleep: 0, maxTries: 1));
     verify(CommitProbe::$handled === [str_repeat('commit', 1000)] && $queue->size($route) === 0, 'Worker dispatch failed');
     CommitProbe::$handled = [];
+    if (method_exists($queue, 'resolveQueue')) {
+        $routes = $app['queue.routes'];
+        foreach (['rollback', 'commit'] as $action) {
+            $routes->forward($route, 'before');
+            $db->beginTransaction();
+            $queue->push(new CommitProbe('deferred'), '', $route);
+            $routes->forward($route, 'after');
+            $action === 'commit' ? $db->commit() : $db->rollBack();
+            verify($queue->size('before') === 0, 'Stale dispatch route used');
+            verify($queue->size('after') === (int) ($action === 'commit'), 'Wrong deferred route or job count');
+        }
+        $job = $queue->pop($route);
+        $routes->forward($route, 'next');
+        $job->delete();
+        verify($job->acknowledged && $queue->size('after') === 0, 'Lease followed new route');
+    }
     echo "PASS $driver SQLite rollback, commit, Bus routing and worker\n";
 }
 

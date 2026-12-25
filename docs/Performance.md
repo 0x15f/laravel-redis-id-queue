@@ -1,4 +1,6 @@
-# Queue and Horizon performance since v0.3.0
+# Queue and Horizon performance at 5587050
+
+These measurements describe the first two optimization passes. See the [current comparison](Dispatch.md) for the latest build and direct comparison with this revision.
 
 The default settings lowered incremental PHP peak memory in all 64 matched batch pairs. Across 16 combinations of payload, encryption and client, the median reduction ranged from **1.1% to 33.7%**. On both clients, 64 KiB encrypted catalog jobs used 31.5% less PHP peak memory. Unencrypted 4 KiB jobs used 10.3% less on PhpRedis and 8.5% less on Predis.
 

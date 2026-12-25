@@ -1,4 +1,6 @@
-# Redis queue polling cost
+# Redis queue polling cost at 5587050
+
+See the [updated delayed-job benchmark](Due.md) for single-call plain migration and reuse of a migrated Horizon body.
 
 An idle worker used to run one script to check migration and a second to reserve. When neither a delay nor a lease has expired, a single script now checks for migrations and attempts a reservation. If jobs are due, the same script moves them and returns the migration result. The worker publishes the Horizon event before requesting a reservation. **A poll that migrates due jobs still needs two round trips**, as in v0.3.0. That first request now includes the reservation arguments and one extra key.
 

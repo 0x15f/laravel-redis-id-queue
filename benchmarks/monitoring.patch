@@ -1,0 +1,26 @@
+--- horizon.php
++++ horizon.php
+@@ -25 +25 @@
+-        return self::$monitored ? [self::TAG] : [];
++        return [self::TAG, 'tenant:42', 'inventory:3'];
+@@ -139 +139 @@
+-if ($port !== 16385 || ! getenv('BENCH_REDIS_ID')
++if ($port !== 16421 || ! getenv('BENCH_REDIS_ID')
+@@ -161 +161,2 @@
+-$flush = function () use ($client, $tags, $monitored) {
++$setSize = (int) getenv('BENCH_SET_SIZE');
++$flush = function () use ($client, $tags, $monitored, $setSize) {
+@@ -163,0 +165,7 @@
++    }
++    $horizon = app('redis')->connection('horizon');
++    for ($i = 0; $i < $setSize; $i += 256) {
++        $horizon->sadd('monitoring', ...array_map(fn ($k) => sprintf('product:%06d', $k), range($i, $i + 255)));
++    }
++    if ((int) $horizon->scard('monitoring') !== $setSize) {
++        throw new RuntimeException('Wrong monitored set size');
+@@ -261 +269 @@
+-    if ($decoded['id'] !== $ids[$i] || str_starts_with($command, 'O:') === $encrypted
++    if ($decoded['tags'] !== $jobs[$i]->tags() || $decoded['id'] !== $ids[$i] || str_starts_with($command, 'O:') === $encrypted
+@@ -295 +303 @@
+-echo json_encode(compact('mode', 'transport', 'encrypted', 'codec', 'kind', 'size', 'n', 'repeat', 'monitored', 'compressed',
++echo json_encode(compact('mode', 'setSize', 'transport', 'encrypted', 'codec', 'kind', 'size', 'n', 'repeat', 'monitored', 'compressed',

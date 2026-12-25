@@ -1,0 +1,30 @@
+Encrypted ID queue, delayed=false, reuse=true
+PASS phpredis old -> new -> old
+PASS phpredis new -> old -> new
+PASS predis old -> new -> old
+PASS predis new -> old -> new
+Encrypted ID queue, delayed=true, reuse=true
+PASS phpredis old -> new -> old
+PASS phpredis new -> old -> new
+PASS predis old -> new -> old
+PASS predis new -> old -> new
+Rollback through JSON retry, delayed=true, reuse=true
+PASS phpredis old -> new -> old
+PASS phpredis new -> old -> new
+PASS predis old -> new -> old
+PASS predis new -> old -> new
+Encrypted ID queue, delayed=false, reuse=false
+PASS phpredis old -> new -> old
+PASS phpredis new -> old -> new
+PASS predis old -> new -> old
+PASS predis new -> old -> new
+Encrypted ID queue, delayed=true, reuse=false
+PASS phpredis old -> new -> old
+PASS phpredis new -> old -> new
+PASS predis old -> new -> old
+PASS predis new -> old -> new
+Rollback through JSON retry, delayed=true, reuse=false
+PASS phpredis old -> new -> old
+PASS phpredis new -> old -> new
+PASS predis old -> new -> old
+PASS predis new -> old -> new

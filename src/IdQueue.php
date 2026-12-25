@@ -48,7 +48,7 @@ final class IdQueue extends RedisQueue
 
     public function getQueue($queue)
     {
-        return 'idq:{'.rawurlencode($this->name($queue)).'}';
+        return Store::key($this->name($queue));
     }
 
     protected function getQueueRedisKey($queue = null)
@@ -58,7 +58,12 @@ final class IdQueue extends RedisQueue
 
     private function store($queue): Store
     {
-        return new Store($this->getConnection(), $this->getQueue($queue), (bool) ($this->config['mirror_bodies'] ?? false));
+        return $this->resolvedStore($this->name($queue));
+    }
+
+    private function resolvedStore(string $name): Store
+    {
+        return new Store($this->getConnection(), Store::key($name), (bool) ($this->config['mirror_bodies'] ?? false));
     }
 
     /** Printable 128-bit identifiers. Older 32-character hex members remain opaque. */
@@ -67,10 +72,10 @@ final class IdQueue extends RedisQueue
         return strtr(substr(base64_encode(random_bytes(16)), 0, 22), '+/', '-_');
     }
 
-    private function event($queue, object $event): void
+    private function event(string $name, object $event): void
     {
         $this->container['events']->dispatch(
-            $event->connection($this->getConnectionName())->queue($this->name($queue))
+            $event->connection($this->getConnectionName())->queue($name)
         );
     }
 
@@ -203,20 +208,23 @@ final class IdQueue extends RedisQueue
         $body = $this->codec->encode($value);
         // queue:retry reuses a UUID. Reset its previous dashboard state
         // before making the retry visible to another worker.
+        // Resolve at write time (including after commit). Listener changes
+        // to the route must not split an enqueue across queues.
+        $name = $this->name($queue);
         $source = null;
         $publishFirst = $job !== null && ($this->config['dashboard_receipts'] ?? false);
         if ($this->horizon) {
             $prepared = $prepared->materialize();
             $event = new JobPending('{}');
-            $event->payload = new DashboardPayload($prepared, $this->getConnectionName(), $this->name($queue), $body, $job === null);
+            $event->payload = new DashboardPayload($prepared, $this->getConnectionName(), $name, $body, $job === null);
             if (! $publishFirst) {
                 $pending = $event->payload;
-                $this->event($queue, $event);
+                $this->event($name, $event);
                 $source = $pending->pendingKey();
             }
         }
 
-        $this->store($queue)->push(
+        $this->resolvedStore($name)->push(
             self::identifier(), $body, (int) ($value['attempts'] ?? 0),
             $delay === null ? null : $this->availableAt($delay), $source
         );
@@ -224,11 +232,11 @@ final class IdQueue extends RedisQueue
         if ($this->horizon) {
             if ($publishFirst) {
                 // Publish only after enqueue. A fast worker may already have reserved it.
-                $this->event($queue, $event);
+                $this->event($name, $event);
             }
             $event = new JobPushed('{}');
             $event->payload = $prepared;
-            $this->event($queue, $event);
+            $this->event($name, $event);
         }
 
         return $value['id'] ?? $value['uuid'] ?? null;
@@ -251,7 +259,7 @@ final class IdQueue extends RedisQueue
         return $this->readLegacy ? $this->popEither($queue, $index) : $this->popId($queue, $index);
     }
 
-    private function publishMigration($queue, array $due): void
+    private function publishMigration(string $name, array &$due): void
     {
         if (! $this->horizon || ! $due) {
             return;
@@ -260,12 +268,13 @@ final class IdQueue extends RedisQueue
         // JobsMigrated normally decodes every JSON string. We already have
         // the arrays and need JSON only for listeners using the raw value.
         $migration = new JobsMigrated([]);
-        $name = $this->name($queue);
-        foreach ($due as $pair) {
+        // Release each wire frame before building its Horizon JSON.
+        for ($i = 0, $count = count($due); $i < $count; $i++) {
             try {
                 $payload = new JobPayload('{}');
-                $payload->decoded = $this->codec->decode($pair[0]);
-                $payload->decoded['attempts'] = (int) $pair[1];
+                $payload->decoded = $this->codec->decode($due[$i][0]);
+                $payload->decoded['attempts'] = (int) $due[$i][1];
+                unset($due[$i]);
                 $payload->value = json_encode($payload->decoded, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
                 $migration->payloads->push(new DashboardPayload($payload, $this->getConnectionName(), $name));
             } catch (Throwable $error) {
@@ -273,19 +282,25 @@ final class IdQueue extends RedisQueue
                 report($error);
             }
         }
-        $this->event($queue, $migration);
+        $this->event($name, $migration);
     }
 
     private function popId($queue, $index)
     {
-        $store = $this->store($queue);
+        $name = $this->name($queue);
+        $store = $this->resolvedStore($name);
         $now = $this->currentTime();
         $token = self::identifier();
-        $item = $store->poll($token, $now + $this->retryAfter, $now, max(1, $this->migrationBatchSize), $this->horizon);
+        $item = $store->poll(
+            $token, $now + $this->retryAfter, $now, max(1, $this->migrationBatchSize), $this->horizon,
+            optimizeMigration: true
+        );
         if (isset($item['migrated'])) {
-            $this->publishMigration($queue, $item['migrated']);
+            $first = $item['first'] ?? null;
+            $this->publishMigration($name, $item['migrated']);
             unset($item);
-            $item = $store->reserve($token, $this->currentTime() + $this->retryAfter);
+            $item = $store->reserve($token, $this->currentTime() + $this->retryAfter, $first);
+            unset($first);
         }
 
         $block = $index === 0 && ! $this->secondaryQueueHadJob;
@@ -319,11 +334,11 @@ final class IdQueue extends RedisQueue
         }
 
         $job = new Job($this->container, $this, $value, $this->connectionName,
-            enum_value($queue) ?: $this->default, $id, $token);
+            enum_value($queue) ?: $this->default, $id, $token, $name);
         if ($this->horizon) {
             try {
                 try {
-                    $this->reservedEvent($queue, new JobReserved('{}'), $job);
+                    $this->reservedEvent($name, new JobReserved('{}'), $job);
                 } finally {
                     if ($this->container->resolved(Stopwatch::class)) {
                         $job->horizonTimer = $this->container->make(Stopwatch::class)->timers[$job->getJobId()] ?? null;
@@ -339,24 +354,24 @@ final class IdQueue extends RedisQueue
         return $job;
     }
 
-    private function reservedEvent($queue, object $event, Job $job): void
+    private function reservedEvent(string $name, object $event, Job $job): void
     {
         $event->payload->value = $job->getReservedJob();
         $event->payload->decoded = array_replace($job->payload(), ['attempts' => $job->attempts()]);
-        $event->payload = new DashboardPayload($event->payload, $this->getConnectionName(), $this->name($queue));
-        $this->event($queue, $event);
+        $event->payload = new DashboardPayload($event->payload, $this->getConnectionName(), $name);
+        $this->event($name, $event);
     }
 
-    private function receipts($queue): ?DashboardReceipts
+    private function receipts(string $name): ?DashboardReceipts
     {
         return ($this->config['dashboard_receipts'] ?? false)
-            ? new DashboardReceipts($this->getConnection(), $this->getQueue($queue))
+            ? new DashboardReceipts($this->getConnection(), Store::key($name))
             : null;
     }
 
     public function repairDashboard($queue = null, int $limit = 50): int
     {
-        $receipts = $this->receipts($queue) ?? throw new LogicException('Enable dashboard_receipts first.');
+        $receipts = $this->receipts($this->name($queue)) ?? throw new LogicException('Enable dashboard_receipts first.');
 
         return $receipts->replay($limit, $this->currentTime());
     }
@@ -383,12 +398,13 @@ final class IdQueue extends RedisQueue
         }
 
         try {
-            $receipts = $this->receipts($queue);
-            $job->acknowledged = $this->store($queue)->ack(
+            $name = $job->reservationQueue ?? $this->name($queue);
+            $receipts = $this->receipts($name);
+            $job->acknowledged = $this->resolvedStore($name)->ack(
                 $job->member, $job->token, $receipts ? DashboardReceipts::header($job) : null, $this->currentTime() + 60
             );
             if ($job->acknowledged && $this->horizon) {
-                $this->reservedEvent($queue, new JobDeleted($job, '{}'), $job);
+                $this->reservedEvent($name, new JobDeleted($job, '{}'), $job);
                 // For failures the separate JobFailed event runs after delete().
                 if (! $job->hasFailed()) {
                     $receipts?->forget($job->member);
@@ -402,8 +418,9 @@ final class IdQueue extends RedisQueue
     public function deleteAndRelease($queue, $job, $delay)
     {
         try {
-            if ($this->store($queue)->release($job->member, $job->token, $this->availableAt($delay)) && $this->horizon) {
-                $this->reservedEvent($queue, new JobReleased('{}', $delay), $job);
+            $name = $job->reservationQueue ?? $this->name($queue);
+            if ($this->resolvedStore($name)->release($job->member, $job->token, $this->availableAt($delay)) && $this->horizon) {
+                $this->reservedEvent($name, new JobReleased('{}', $delay), $job);
             }
         } finally {
             $this->forgetTimer($job);
@@ -439,18 +456,19 @@ final class IdQueue extends RedisQueue
         return $legacy === null ? $time : min($time ?? $legacy, $legacy);
     }
 
-    private function expanded(array $pair): string
-    {
-        $value = $this->codec->decode($pair[0]);
-        $value['attempts'] = (int) $pair[1];
-
-        return json_encode($value, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
-    }
-
     private function inspect($queue, string $state): Collection
     {
-        $jobs = collect($this->store($queue)->inspect($state))
-            ->map(fn ($pair) => Framework::inspected($this->expanded($pair), $this->name($queue)));
+        // Do not hold the complete Redis reply alongside the expanded
+        // collection. Release each pair before constructing the next job.
+        $name = $this->name($queue);
+        $rows = $this->resolvedStore($name)->inspect($state);
+        $jobs = new Collection;
+        for ($i = 0, $count = count($rows); $i < $count; $i++) {
+            $value = $this->codec->decode($rows[$i][0]);
+            $value['attempts'] = (int) $rows[$i][1];
+            unset($rows[$i]);
+            $jobs->push(Framework::inspected($value, $name));
+        }
 
         return $this->readLegacy ? $jobs->concat($this->inspectLegacy($queue, $state)) : $jobs;
     }

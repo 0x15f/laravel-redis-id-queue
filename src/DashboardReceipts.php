@@ -25,7 +25,7 @@ final class DashboardReceipts
     {
         return json_encode([
             'connection' => $job->getConnectionName(),
-            'queue' => $job->getQueue(),
+            'queue' => $job->reservationQueue ?? $job->getQueue(),
             'attempts' => $job->attempts(),
             'failed' => $job->hasFailed(),
         ], JSON_THROW_ON_ERROR)."\n";

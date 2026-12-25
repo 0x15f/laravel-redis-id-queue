@@ -24,6 +24,12 @@ final class Store
     ) {
     }
 
+    /** @internal Build the Redis key from a queue name already resolved by Laravel. */
+    public static function key(string $name): string
+    {
+        return 'idq:{'.rawurlencode($name).'}';
+    }
+
     private function run(string $script, int $keys, mixed ...$args): mixed
     {
         return Script::run($this->redis, $script, $keys, ...$args);
@@ -99,7 +105,7 @@ LUA;
     }
 
     // A nil Lua result means nothing was due. An empty table means jobs
-    // moved without payloads, which still requires a separate reservation.
+    // moved without payloads. A plain worker can still reserve immediately.
     private const MIGRATE = <<<'LUA'
 local function migrate(delayed, now, limit, withBodies)
     local ready, bodies, attempts, reserved, leases, notify, mirror = unpack(KEYS, 1, 7)
@@ -110,7 +116,7 @@ local function migrate(delayed, now, limit, withBodies)
     if #due[1] + #due[2] == 0 then return nil end
     local moved = {}
     -- Preflight both destinations before moving the first item in either batch.
-    redis.call('llen', ready)
+    local ahead = redis.call('llen', ready)
     redis.call('llen', notify)
     if #due[2] > 0 then redis.call('hlen', leases) end
     if withBodies then
@@ -143,7 +149,7 @@ local function migrate(delayed, now, limit, withBodies)
             redis.call('rpush', notify, 1)
         end
     end
-    return moved
+    return moved, ahead == 0
 end
 LUA;
 
@@ -151,7 +157,7 @@ LUA;
 local id = redis.call('lindex', KEYS[1], 0)
 if not id then return nil end
 local notified = redis.call('llen', KEYS[6])
-if not ARGV[4] then redis.call('zcard', KEYS[4]) end
+if not KEYS[9] then redis.call('zcard', KEYS[4]) end
 redis.call('hlen', KEYS[5])
 redis.call('hlen', KEYS[3])
 local body = redis.call('hget', KEYS[2], id)
@@ -163,6 +169,11 @@ elseif ARGV[3] == '1' then
 end
 local result
 if body then
+    -- A migration listener may have reserved the first job, replaced its
+    -- body or changed the order. Redis always chooses the ID and attempts.
+    if ARGV[4] and not KEYS[9] and #body == tonumber(ARGV[4]) and redis.sha1hex(body) == ARGV[5] then
+        body = 0
+    end
     local attempts = redis.call('hincrby', KEYS[3], id, 1)
     redis.call('zadd', KEYS[4], ARGV[2], id)
     redis.call('hset', KEYS[5], id, ARGV[1])
@@ -181,38 +192,65 @@ return result
 LUA;
 
     private const POLL = self::MIGRATE."\n".<<<'LUA'
-local moved = migrate(KEYS[9], ARGV[4], ARGV[5], ARGV[6] == '1')
-if moved then return {0, moved} end
+local moved, first = migrate(KEYS[9], ARGV[4], ARGV[5], ARGV[6] == '1')
+if moved and ARGV[6] ~= '2' then return {first and 1 or 0, moved} end
 LUA
         ."\n".self::RESERVE;
 
     /**
      * A migration must reach Horizon before this worker reserves a job.
-     * Otherwise the same script can reserve the next ready job immediately.
+     * Plain workers can reserve in the same call even after moving due jobs.
      *
-     * @return array{string, string, int}|array{migrated: list<array{string, int}>}|null
+     * @return array{string, string, int}|array{migrated: list<array{string, int}>, first?: string}|null
      */
-    public function poll(string $token, int $deadline, int $now, int $limit, bool $withBodies): ?array
+    public function poll(string $token, int $deadline, int $now, int $limit, bool $withBodies, bool $optimizeMigration = false): ?array
     {
         if ($limit < 1) {
             throw new InvalidArgumentException('Migration batch size must be positive.');
         }
 
+        // 0 reports the migration alone, 1 includes Horizon bodies,
+        // 2 continues straight to the reservation in the same script.
+        $mode = $withBodies ? 1 : ($optimizeMigration ? 2 : 0);
         $item = $this->run(self::POLL, 9, $this->base, $this->base.':bodies', $this->base.':attempts',
             $this->base.':reserved', $this->base.':leases', $this->base.':notify',
             $this->base.':mirror', $this->base.':quarantine', $this->base.':delayed',
-            $token, $deadline, (int) $this->mirrorBodies, $now, $limit, (int) $withBodies);
+            $token, $deadline, (int) $this->mirrorBodies, $now, $limit, $mode);
 
-        // IDs from Redis lists are bulk strings, so integer zero is unambiguous.
-        return ($item[0] ?? null) === 0 ? ['migrated' => $item[1]] : $this->reservation($item);
+        // IDs are bulk strings, even for a numeric ID. A migration
+        // returns an integer flag indicating whether the ready list was empty.
+        if (! is_int($item[0] ?? null)) {
+            return $this->reservation($item);
+        }
+
+        $result = ['migrated' => $item[1]];
+        if ($optimizeMigration && $item[0] === 1 && isset($item[1][0][0]) && self::canReuse($item[1][0][0])) {
+            $result['first'] = $item[1][0][0];
+        }
+
+        return $result;
+    }
+
+    private static function canReuse(string $body): bool
+    {
+        $size = strlen($body);
+
+        return $size >= 256 && $size <= 1048576;
     }
 
     /** @return array{string, string, int}|null ID, body and pre-reservation attempts. */
-    public function reserve(string $token, int $deadline): ?array
+    public function reserve(string $token, int $deadline, ?string $migrated = null): ?array
     {
+        // Skip the second download only for bounded, already received
+        // frames. Compare inside the script, before trusting the hint.
+        $hint = $migrated !== null && self::canReuse($migrated) ? [strlen($migrated), sha1($migrated)] : [];
+
         $item = $this->run(self::RESERVE, 8, $this->base, $this->base.':bodies', $this->base.':attempts',
             $this->base.':reserved', $this->base.':leases', $this->base.':notify',
-            $this->base.':mirror', $this->base.':quarantine', $token, $deadline, (int) $this->mirrorBodies);
+            $this->base.':mirror', $this->base.':quarantine', $token, $deadline, (int) $this->mirrorBodies, ...$hint);
+        if (($item[1] ?? null) === 0 && $hint) {
+            $item[1] = $migrated;
+        }
 
         return $this->reservation($item);
     }

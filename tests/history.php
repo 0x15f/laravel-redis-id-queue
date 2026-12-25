@@ -99,6 +99,20 @@ $jobs = app(JobRepository::class);
 $tags = app(TagRepository::class);
 $r = app('redis')->connection('horizon');
 verify($jobs instanceof DashboardRepository && \IdQueue\Compatibility\Framework::isCluster($r) === $cluster, 'Unexpected dashboard repository');
+$watch = ['first' => 'history:1', 3 => 'missing', 7 => 'history:1', 'last' => "history:\0tag"];
+verify($tags->monitored([]) === [] && $tags->monitored($watch) === [], 'Expected no monitored tags');
+$tags->monitor('history:1');
+$freshTags = new \IdQueue\HorizonTags(app('redis'));
+verify($freshTags->monitored($watch) === ['first' => 'history:1', 7 => 'history:1'], 'Unexpected first tag lookup');
+$longTag = str_repeat('a', 257);
+$r->sadd('monitoring', $longTag, "history:\0tag", ...array_map(fn ($i) => 'history:'.$i, range(2, 256)));
+foreach ([$watch, $watch, ['history:1'], [$longTag], [null, 0, true, 'history:2'], array_fill(0, 40, 'history:3')] as $query) {
+    verify($tags->monitored($query) === array_intersect($query, $tags->monitoring()), 'Monitoring result differs from Horizon');
+}
+$tags->stopMonitoring('history:1');
+verify($tags->monitored($watch) === ['last' => "history:\0tag"], 'Stale tag monitoring after removal');
+$r->del('monitoring');
+verify($tags->monitored($watch) === [], 'Expected an empty monitoring set after deletion');
 $tags->monitor('history:probe');
 $probe = new HistoryProbe;
 

@@ -21,5 +21,6 @@ until run=$(docker exec "$id" redis-cli -p 16845 INFO server | tr -d '\r' | sed 
     sleep 0.25
 done
 for client in phpredis predis; do
+    IDQ_TEST_NODE="$run" REDIS_CLIENT="$client" REDIS_PORT=16845 php tests/tag-permissions.php "$horizon"
     IDQ_TEST_NODE="$run" REDIS_CLIENT="$client" REDIS_PORT=16845 php tests/pressure.php "$horizon"
 done

@@ -25,16 +25,19 @@ final class Framework
         return false;
     }
 
-    public static function inspected(string $json, string $queue): object
+    public static function inspected(string|array $payload, string $queue): object
     {
-        if (class_exists(InspectedJob::class)) {
-            return InspectedJob::fromPayload($json, queue: $queue);
+        if (is_string($payload)) {
+            if (class_exists(InspectedJob::class)) {
+                return InspectedJob::fromPayload($payload, queue: $queue);
+            }
+
+            $payload = json_decode($payload, true, flags: JSON_THROW_ON_ERROR);
         }
 
-        // Laravel 12 lacks InspectedJob. Expose the same fields without loading the command.
-        $payload = json_decode($json, true, flags: JSON_THROW_ON_ERROR);
-
-        return (object) [
+        // ID jobs already have an array. Keep the command opaque and
+        // expose the same fields on Laravel 12, which lacks InspectedJob.
+        $fields = [
             'uuid' => $payload['uuid'] ?? null,
             'queue' => $queue,
             'name' => $payload['displayName'] ?? null,
@@ -42,5 +45,7 @@ final class Framework
             'payload' => $payload,
             'createdAt' => isset($payload['createdAt']) ? Carbon::createFromTimestamp($payload['createdAt']) : null,
         ];
+
+        return class_exists(InspectedJob::class) ? new InspectedJob(...$fields) : (object) $fields;
     }
 }

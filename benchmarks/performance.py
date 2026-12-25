@@ -11,6 +11,7 @@ import sys
 import time
 from collections import defaultdict
 from contextlib import contextmanager
+from itertools import permutations
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
@@ -87,15 +88,21 @@ def run(args):
     # Apply after sanitizing inherited queue settings. v0.3.0 ignores the flag.
     if args.reuse_pending:
         env['ID_QUEUE_REUSE_PENDING'] = 'true'
+    sources = dict(zip(VARIANTS, (args.baseline, HERE.parent)))
+    if getattr(args, 'previous', None):
+        sources['previous'] = args.previous
+    orders = list(permutations(sources))
+    if args.reps % len(orders):
+        raise ValueError(f'Use a multiple of {len(orders)} repetitions for balanced order')
     with TemporaryDirectory() as tmp, args.output.open('x') as out, disposable_redis(args.cpu) as run_id:
         env['BENCH_REDIS_ID'] = run_id
         copies = {label: snapshot(source, Path(tmp) / label)
-                  for label, source in zip(VARIANTS, (args.baseline, HERE.parent))}
+                  for label, source in sources.items()}
         for repeat in range(1, args.reps + 1):
             for kind, size in CASES:
                 for encrypted in (False, True):
                     env['BENCH_ENCRYPTED'] = str(int(encrypted))
-                    for variant in (VARIANTS if repeat % 2 else reversed(VARIANTS)):
+                    for variant in orders[(repeat - 1) % len(orders)]:
                         script, digest = copies[variant]
                         cmd = [*pin, 'php', '-d', 'memory_limit=512M', '-d', 'opcache.enable_cli=0',
                                '-d', f'auto_prepend_file={root}/vendor/autoload.php',
@@ -136,8 +143,9 @@ def summarize(args):
             jobs.add(row['n'])
             clients.add(row['transport'])
             groups[key][row['repeat']] = measure(row)
+    variants = (*VARIANTS, 'previous') if 'previous' in digests else VARIANTS
     expected = {(kind, size, encrypted, variant) for kind, size in CASES
-                for encrypted in (False, True) for variant in VARIANTS}
+                for encrypted in (False, True) for variant in variants}
     if set(groups) != expected or len(jobs) != 1 or len(clients) != 1 or any(len(v) != 1 for v in digests.values()):
         raise ValueError('Incomplete matrix or mixed sources')
     reps = len(next(iter(groups.values())))
@@ -173,6 +181,7 @@ if __name__ == '__main__':
     start.add_argument('horizon', type=Path)
     start.add_argument('baseline', type=Path)
     start.add_argument('output', type=Path)
+    start.add_argument('--previous', type=Path, help='Also compare an intermediate revision in all six run orders')
     start.add_argument('--cpu', type=int, help='Pin both PHP and Redis to this Linux logical CPU')
     start.add_argument('--reuse-pending', action='store_true',
                        help='Request server-side reuse of the pending Horizon frame. v0.3.0 ignores this setting.')

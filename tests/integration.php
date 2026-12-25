@@ -164,6 +164,10 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         check(strlen($redis->lindex($key, 0)) < 256, 'Ready list contains a full job');
         $pending = $queue->pendingJobs()->sole();
         expanded($pending->payload, $command, 'pending inspection');
+        $expected = \IdQueue\Compatibility\Framework::inspected(
+            json_encode($pending->payload, JSON_THROW_ON_ERROR), $pending->queue
+        );
+        check($pending == $expected && $pending->uuid === $id, 'Inspection differs from the JSON representation');
         check($pending->attempts === 0 && $pending->payload['data']['batchId'] === 'batch-123', 'Missing metadata');
         dashboard($store, $id, $command, 'pending');
 

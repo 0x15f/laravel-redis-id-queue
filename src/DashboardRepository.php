@@ -4,6 +4,7 @@ namespace IdQueue;
 
 use Carbon\CarbonImmutable;
 use IdQueue\Compatibility\Framework;
+use Illuminate\Contracts\Config\Repository as Config;
 use Illuminate\Contracts\Redis\Factory;
 use Illuminate\Support\Collection;
 use Laravel\Horizon\JobPayload;
@@ -24,10 +25,12 @@ final class DashboardRepository extends RedisJobRepository
         $this->reader = new Codec('none');
     }
 
-    private function enabled($connection): bool
+    private function enabled($connection, ?Config $config = null): bool
     {
-        return config('id-queue.dashboard') === true
-            && config("queue.connections.$connection.driver") === 'horizon-id';
+        $config ??= config();
+
+        return $config->get('id-queue.dashboard') === true
+            && $config->get("queue.connections.$connection.driver") === 'horizon-id';
     }
 
     private function legacyEvent($connection, ?JobPayload $payload): bool
@@ -65,7 +68,9 @@ final class DashboardRepository extends RedisJobRepository
 
     public function pushed($connection, $queue, JobPayload $payload)
     {
-        if (! $this->enabled($connection)) {
+        // Resolve once per event. Long-running workers can switch tenants.
+        $config = config();
+        if (! $this->enabled($connection, $config)) {
             return parent::pushed($connection, $queue, $payload);
         }
 
@@ -97,11 +102,11 @@ return redis.call('expireat', KEYS[1], ARGV[8])
 LUA, count($keys), ...array_merge($keys, [$payload->id(), $this->timestamp(),
             $connection, $queue, $payload->displayName(), $this->frame($connection, $payload),
             $payload->decoded['attempts'] ?? 0, $this->expires($this->pendingJobExpires),
-            config("queue.connections.$connection.dashboard_receipts") ? '1' : '0', $payload->decoded['pushedAt'] ?? '']));
+            $config->get("queue.connections.$connection.dashboard_receipts") ? '1' : '0', $payload->decoded['pushedAt'] ?? '']));
         // Only standalone queues using Horizon's named Redis connection can
         // copy the pending frame. Bound the work performed inside Redis Lua.
-        if ($stored && $payload instanceof DashboardPayload && config('id-queue.reuse_pending') === true
-            && config("queue.connections.$connection.connection", 'default') === config('horizon.use', 'default')
+        if ($stored && $payload instanceof DashboardPayload && $config->get('id-queue.reuse_pending') === true
+            && $config->get("queue.connections.$connection.connection", 'default') === $config->get('horizon.use', 'default')
             && ($size = strlen($payload->frame() ?? '')) >= 512 && $size <= 1048576) {
             $payload->storedOn($redis);
         }

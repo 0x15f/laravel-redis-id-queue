@@ -1,0 +1,127 @@
+{
+    "client": "predis",
+    "jobs": 10000,
+    "reuse_pending": true,
+    "dashboard_receipts": false,
+    "encrypted": 5000,
+    "released": 2000,
+    "crashed_after_reserve": 1,
+    "delayed": 588,
+    "elapsed_seconds": 3.931,
+    "completed_per_second": 2543.9,
+    "processes": {
+        "producer-0": {
+            "count": 5000,
+            "cpu_seconds": 1.0143,
+            "samples": [],
+            "final": {
+                "rss_kib": 37704,
+                "rss_peak_kib": 37704,
+                "heap_kib": 21185,
+                "heap_peak_kib": 21269,
+                "timers": 0
+            }
+        },
+        "producer-1": {
+            "count": 4999,
+            "cpu_seconds": 1.5545,
+            "samples": [],
+            "final": {
+                "rss_kib": 39588,
+                "rss_peak_kib": 39588,
+                "heap_kib": 21248,
+                "heap_peak_kib": 21373,
+                "timers": 0
+            }
+        },
+        "worker-0": {
+            "count": 3020,
+            "cpu_seconds": 1.1456,
+            "samples": {
+                "200": {
+                    "rss_kib": 39212,
+                    "rss_peak_kib": 39212,
+                    "heap_kib": 21055,
+                    "heap_peak_kib": 21192,
+                    "timers": 0
+                }
+            },
+            "final": {
+                "rss_kib": 42852,
+                "rss_peak_kib": 42852,
+                "heap_kib": 21052,
+                "heap_peak_kib": 24773,
+                "timers": 0
+            }
+        },
+        "worker-1": {
+            "count": 3040,
+            "cpu_seconds": 1.1076,
+            "samples": {
+                "200": {
+                    "rss_kib": 39192,
+                    "rss_peak_kib": 39192,
+                    "heap_kib": 21059,
+                    "heap_peak_kib": 21196,
+                    "timers": 0
+                }
+            },
+            "final": {
+                "rss_kib": 42356,
+                "rss_peak_kib": 42356,
+                "heap_kib": 21056,
+                "heap_peak_kib": 24380,
+                "timers": 0
+            }
+        },
+        "worker-2": {
+            "count": 2903,
+            "cpu_seconds": 1.1067,
+            "samples": {
+                "200": {
+                    "rss_kib": 39220,
+                    "rss_peak_kib": 39220,
+                    "heap_kib": 21043,
+                    "heap_peak_kib": 21200,
+                    "timers": 0
+                }
+            },
+            "final": {
+                "rss_kib": 44236,
+                "rss_peak_kib": 44236,
+                "heap_kib": 21052,
+                "heap_peak_kib": 24401,
+                "timers": 0
+            }
+        },
+        "worker-3": {
+            "count": 3037,
+            "cpu_seconds": 1.1012,
+            "samples": {
+                "200": {
+                    "rss_kib": 39244,
+                    "rss_peak_kib": 39244,
+                    "heap_kib": 21071,
+                    "heap_peak_kib": 21196,
+                    "timers": 0
+                }
+            },
+            "final": {
+                "rss_kib": 39264,
+                "rss_peak_kib": 39264,
+                "heap_kib": 21060,
+                "heap_peak_kib": 21205,
+                "timers": 0
+            }
+        }
+    },
+    "redis_peak_delta_bytes": 19506096,
+    "redis_after_delta_bytes": 19137456,
+    "mean_dashboard_payload_bytes": {
+        "encrypted": 1161,
+        "plain": 489
+    },
+    "history_checked": 10000,
+    "duplicate_or_missing": 0,
+    "queue_keys_remaining": 0
+}

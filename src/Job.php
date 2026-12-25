@@ -25,6 +25,8 @@ final class Job extends RedisJob
         string $queue,
         public readonly string $member,
         public readonly string $token,
+        // Keep getQueue() logical, but never follow a new route for an existing lease.
+        public readonly ?string $reservationQueue = null,
     ) {
         // Reuse Laravel's job lifecycle. Materialize JSON only for callers that ask for it.
         $this->decoded = $data;
@@ -84,7 +86,10 @@ final class Job extends RedisJob
     public function forgetFailureReceipt(): void
     {
         if ($this->redis->getConfig()['dashboard_receipts'] ?? false) {
-            (new DashboardReceipts($this->redis->getConnection(), $this->redis->getQueue($this->queue)))
+            $key = $this->reservationQueue !== null
+                ? Store::key($this->reservationQueue)
+                : $this->redis->getQueue($this->queue);
+            (new DashboardReceipts($this->redis->getConnection(), $key))
                 ->forget($this->member);
         }
     }

@@ -1,0 +1,91 @@
+--- horizon.php
++++ horizon.php
+@@ -15,0 +16,4 @@
++    use \Illuminate\Queue\InteractsWithQueue;
++
++    public static bool $retry;
++    public static array $attempts = [];
+@@ -30,2 +34,8 @@
+-        if ($this->idx !== self::$done || hash('xxh3', $this->data) !== self::$hashes[$this->idx]) {
+-            throw new RuntimeException('Job failed order or hash validation');
++        $attempt = (self::$attempts[$this->idx] ?? 0) + 1;
++        if ($this->attempts() !== $attempt || $attempt > (self::$retry ? 2 : 1) || hash('xxh3', $this->data) !== self::$hashes[$this->idx]) {
++            throw new RuntimeException('Job failed attempt or hash validation');
++        }
++        self::$attempts[$this->idx] = $attempt;
++        if (self::$retry && $attempt === 1) {
++            $this->release(0);
++            return;
+@@ -69 +79,4 @@
+-$mode = 'horizon';
++$mode = getenv('BENCH_DRIVER');
++$retry = CompressionBenchJob::$retry = getenv('BENCH_RETRY') === '1';
++$batch = (int) getenv('BENCH_BATCH');
++$history = $mode === 'horizon-id';
+@@ -115 +128 @@
+-    'driver' => $stock ? 'redis' : 'horizon-id',
++    'driver' => $mode, 'migration_batch_size' => $batch,
+@@ -139 +152 @@
+-if ($port !== 16385 || ! getenv('BENCH_REDIS_ID')
++if ($port !== 16419 || ! getenv('BENCH_REDIS_ID')
+@@ -174 +187 @@
+-$options = new WorkerOptions(sleep: 0, maxTries: 1);
++$options = new WorkerOptions(sleep: 0, maxTries: 2);
+@@ -182 +195,13 @@
+-$push = function (int $count) use ($jobs, $queue, &$ids) {
++$events = [];
++if ($history) {
++    $app['events']->listen(\Laravel\Horizon\Events\JobsMigrated::class, function ($event) use (&$events) {
++        foreach ($event->payloads as $job) {
++            $events[$job->id()] = ($events[$job->id()] ?? '').'M';
++        }
++    });
++    $app['events']->listen(\Laravel\Horizon\Events\JobReserved::class, function ($event) use (&$events) {
++        $id = $event->payload->id();
++        $events[$id] = ($events[$id] ?? '').'R'.$event->payload->decoded['attempts'];
++    });
++}
++$push = function (int $count, bool $inspect = false) use ($jobs, $queue, &$ids, $retry) {
+@@ -184 +209 @@
+-        $ids[] = $queue->push($jobs[$i]);
++        $ids[] = $inspect || $retry ? $queue->push($jobs[$i]) : $queue->later(0, $jobs[$i]);
+@@ -187 +212,2 @@
+-$drainJobs = function (int $count) use ($worker, $options) {
++$drainJobs = function (int $count) use ($worker, $options, $retry) {
++    $count *= $retry ? 2 : 1;
+@@ -193 +219,11 @@
+-$verify = function (int $count) use ($queue, $tags, $monitored, $redis, $key, &$ids) {
++$verify = function (int $count) use ($queue, $tags, $monitored, $redis, $key, &$ids, &$events, $retry, $history) {
++    if (count(CompressionBenchJob::$attempts) !== $count || count(array_unique($ids)) !== $count) {
++        throw new RuntimeException('Missing job attempts or duplicate IDs');
++    }
++    if ($history) {
++        foreach ($ids as $id) {
++            if (($events[$id] ?? null) !== ($retry ? 'R1MR2' : 'MR1')) {
++                throw new RuntimeException('Missing, duplicate or out-of-order migration / reservation events');
++            }
++        }
++    }
+@@ -204 +240 @@
+-    if ($horizon->zcard('completed_jobs') !== $count || $horizon->zcard('failed_jobs') || $horizon->zcard('pending_jobs')
++    if ($horizon->zcard('completed_jobs') !== ($history ? $count : 0) || $horizon->zcard('failed_jobs') || $horizon->zcard('pending_jobs')
+@@ -211 +247,4 @@
+-$readDashboard = function (bool $check = false) use ($repo, &$ids, $expected, $encrypted) {
++$readDashboard = function (bool $check = false) use ($repo, &$ids, $expected, $encrypted, $history, $retry) {
++    if (! $history) {
++        return;
++    }
+@@ -221 +260 @@
+-            if ($record->status !== 'completed' || $record->id !== $ids[$index]
++            if (($payload['attempts'] ?? null) !== ($retry ? 2 : 1) || $record->status !== 'completed' || $record->id !== $ids[$index]
+@@ -234 +273 @@
+-$push($n);
++$push($n, true);
+@@ -256 +295 @@
+-    if ($bytes !== app('redis')->connection('horizon')->hget($ids[$i], 'payload')) {
++    if ($history && $bytes !== app('redis')->connection('horizon')->hget($ids[$i], 'payload')) {
+@@ -283,0 +323 @@
++CompressionBenchJob::$attempts = $events = [];
+@@ -295 +335 @@
+-echo json_encode(compact('mode', 'transport', 'encrypted', 'codec', 'kind', 'size', 'n', 'repeat', 'monitored', 'compressed',
++echo json_encode(compact('mode', 'retry', 'batch', 'transport', 'encrypted', 'codec', 'kind', 'size', 'n', 'repeat', 'monitored', 'compressed',
