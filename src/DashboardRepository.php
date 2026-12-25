@@ -57,7 +57,9 @@ final class DashboardRepository extends RedisJobRepository
 
     private function expires(int $minutes): int
     {
-        return CarbonImmutable::now()->addMinutes($minutes)->getTimestamp();
+        // Horizon retention uses elapsed minutes. Keep Carbon's test clock
+        // without constructing a date interval for every push and completion.
+        return CarbonImmutable::now()->getTimestamp() + $minutes * 60;
     }
 
     public function pushed($connection, $queue, JobPayload $payload)
@@ -77,11 +79,11 @@ final class DashboardRepository extends RedisJobRepository
         }
 
         Script::run($this->connection(), <<<'LUA'
-local status = redis.call('hget', KEYS[1], 'status')
-if status and #KEYS > 3 then
+local status = redis.call('hexists', KEYS[1], 'status')
+if status == 1 and #KEYS > 3 then
     for i = 4, #KEYS do redis.call('zrem', KEYS[i], ARGV[1]) end
     redis.call('hdel', KEYS[1], 'failed_at', 'exception', 'context', 'completed_at', 'reserved_at', 'delay')
-elseif status and ARGV[9] == '1' then
+elseif status == 1 and ARGV[9] == '1' then
     return 0
 end
 redis.call('zadd', KEYS[2], -ARGV[2], ARGV[1])
@@ -269,10 +271,9 @@ LUA, count($keys), ...$keys, ...$args);
         $args = array_pad($args, 7, '');
         $args[] = $payload->decoded['pushedAt'] ?? '';
         $script = <<<'LUA'
-local pushed = redis.call('hget', KEYS[1], 'iq_pushed')
+local fields = redis.call('hmget', KEYS[1], 'status', 'iq_attempts', 'iq_pushed')
+local status, previous, pushed = fields[1], tonumber(fields[2]) or -1, fields[3]
 if pushed and pushed ~= '' and ARGV[8] ~= '' and pushed ~= ARGV[8] then return 0 end
-local status = redis.call('hget', KEYS[1], 'status')
-local previous = tonumber(redis.call('hget', KEYS[1], 'iq_attempts')) or -1
 if previous > tonumber(ARGV[3]) or status == 'failed'
     or (status == 'completed' and ARGV[5] ~= 'monitored_jobs' and previous >= 0) then return 0 end
 if previous < 0 or redis.call('hexists', KEYS[1], 'payload') == 0 or redis.call('hexists', KEYS[1], 'id') == 0 then
@@ -282,15 +283,16 @@ if previous < 0 or redis.call('hexists', KEYS[1], 'payload') == 0 or redis.call(
 end
 redis.call('zadd', KEYS[2], -ARGV[2], ARGV[1])
 redis.call('zrem', KEYS[3], ARGV[1])
-redis.call('hset', KEYS[1], 'iq_attempts', ARGV[3])
 if ARGV[5] == 'failed_jobs' then
     redis.call('zadd', KEYS[4], -ARGV[2], ARGV[1])
     redis.call('zrem', KEYS[5], ARGV[1])
     redis.call('zrem', KEYS[6], ARGV[1])
     redis.call('hset', KEYS[1], 'status', 'failed', 'failed_at', ARGV[2],
-        'exception', ARGV[6], 'context', ARGV[7])
+        'exception', ARGV[6], 'context', ARGV[7], 'iq_attempts', ARGV[3])
 elseif status ~= 'completed' then
-    redis.call('hset', KEYS[1], 'status', 'completed', 'completed_at', ARGV[2])
+    redis.call('hset', KEYS[1], 'status', 'completed', 'completed_at', ARGV[2], 'iq_attempts', ARGV[3])
+else
+    redis.call('hset', KEYS[1], 'iq_attempts', ARGV[3])
 end
 redis.call('expireat', KEYS[1], ARGV[4])
 return 1
@@ -354,8 +356,32 @@ LUA, 2, $payload->retryOf(), $payload->id(), $payload->id(), $failed ? 'failed' 
 
     public function getJobs(array $ids, $indexFrom = 0)
     {
-        return ClusterRecovery::run($this->connection(), fn () => parent::getJobs($ids, $indexFrom), true)
-            ->each(fn ($job) => $this->expand($job));
+        if (! $ids) {
+            return new Collection;
+        }
+
+        $rows = ClusterRecovery::run($this->connection(), fn () => $this->pipeline(function ($pipe) use ($ids) {
+            foreach ($ids as $id) {
+                $pipe->hmget($id, $this->keys);
+            }
+        }), true);
+
+        // PhpRedis keys its pipeline replies by field, Predis by position.
+        // Keep Horizon's order and skip expired records without materializing
+        // filtered, reindexed and mapped copies of the whole page.
+        $jobs = [];
+        for ($i = 0, $count = count($rows); $i < $count; $i++) {
+            $row = $rows[$i];
+            unset($rows[$i]);
+            if (! is_array($row) || ($row['id'] ?? $row[0] ?? false) === false) {
+                continue;
+            }
+            $job = (object) array_combine($this->keys, $row);
+            $job->index = $indexFrom++;
+            $jobs[] = $this->expand($job);
+        }
+
+        return new Collection($jobs);
     }
 
     public function findFailed($id)

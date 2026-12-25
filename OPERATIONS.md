@@ -24,7 +24,7 @@ Alert on a nonzero quarantine count, repeated decoder errors, rising queue wait 
 | `:notify` | List | Wakeups for blocking workers |
 | `:quarantine` | Hash | Unreadable bodies indexed by internal ID |
 
-An internal ID belongs to one dispatch. It differs from the Laravel UUID shown in Horizon. The queue and the dashboard keep separate copies of a job with independent lifetimes.
+An internal ID belongs to one dispatch. Treat it as an opaque string. A queue can contain both 32-character hexadecimal IDs and 22-character unpadded Base64URL IDs. Both encode 16 random bytes. It differs from the Laravel UUID shown in Horizon. The queue and the dashboard keep separate copies of a job with independent lifetimes.
 
 ## When a worker stops
 
@@ -70,7 +70,7 @@ Run `php artisan id-queue:check catalog --queue=catalog-v2` to monitor receipt c
 ## Compatibility
 
 - The 12-byte header identifies the format version, codec, original length and CRC32. The envelope is a serialized PHP array containing arrays, scalars and null. The decoder checks size, nesting and checksum. The Laravel command stays serialized until Laravel handles the job. CRC32 detects accidental damage. Only trusted producers should have write access.
-- Lua scripts update queue state atomically. PhpRedis caches script digests and falls back after `NOSCRIPT`. Predis uses `EVAL`. Bulk dispatch submits jobs individually, so an error partway through can leave some jobs queued. Inspecting a whole queue can load every matching body into memory.
+- Lua scripts update queue state atomically. Both clients use EVALSHA and fall back to EVAL on NOSCRIPT. Ensure ACLs permit both commands. Bulk dispatch submits jobs individually, so an error partway through can leave some jobs queued. Inspecting a whole queue can load every matching body into memory.
 - In compact mode the package changes Horizon’s metrics listener and skips monitored-tag lookups for empty tag lists. Both `read` and `true` replace the job repository. The failed-event listener checks ID acknowledgements whenever Horizon is installed. Test custom bindings, retry flows and direct Redis consumers before rollout.
 - The [test suite](TESTING.md) covers standalone Redis, [Redis Cluster](docs/Cluster.md) and [replica promotion](docs/Failover.md). Test failover, persistence, your process manager and representative concurrency before routing production jobs.
 

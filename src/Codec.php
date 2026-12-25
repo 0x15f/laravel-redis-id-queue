@@ -81,15 +81,6 @@ final class Codec
     public function encode(#[\SensitiveParameter] array $payload): string
     {
         self::validate($payload);
-        $raw = serialize($payload);
-        $size = strlen($raw);
-
-        if ($size > self::LIMIT) {
-            throw new LengthException('Queue payload exceeds 32 MiB.');
-        }
-
-        $body = $raw;
-        $id = 0;
         $encrypted = ($payload['job'] ?? null) === 'Illuminate\Queue\CallQueuedHandler@call'
             && ! str_starts_with($payload['data']['command'] ?? '', 'O:');
 
@@ -97,21 +88,68 @@ final class Codec
             && ! in_array($payload['data']['commandName'] ?? null, $this->excludeEncrypted, true)
             && ! in_array($payload['displayName'] ?? null, $this->excludeEncrypted, true)
             && is_string($payload['data']['command'] ?? null) && strlen($payload['data']['command']) >= $this->threshold) {
-            return $this->encodeEncrypted($payload, $raw);
-        }
-
-        if ($size >= $this->threshold && ! $encrypted && $this->codec !== 'none') {
-            $packed = $this->codec === 'zstd'
-                ? $this->zstd()->_compress($raw)
-                : $this->lz4Compress($raw);
-
-            if ((self::HEADER + strlen($packed)) * 100 <= $size * 95) {
-                $body = $packed;
-                $id = array_search($this->codec, self::CODECS, true);
+            $size = self::expandedSize($payload);
+            self::checkSize($size);
+            $frame = $this->encodeEncrypted($payload, $size);
+            if ($frame !== null) {
+                return $frame;
             }
         }
 
-        return self::MAGIC.chr($id).pack('NN', $size, crc32($raw)).$body;
+        $raw = serialize($payload);
+        $size = strlen($raw);
+        self::checkSize($size);
+
+        if ($size >= $this->threshold && ! $encrypted && $this->codec !== 'none') {
+            $frame = $this->compressedFrame($raw);
+            if ($frame !== null) {
+                return $frame;
+            }
+        }
+
+        return self::MAGIC."\x00".pack('NN', $size, crc32($raw)).$raw;
+    }
+
+    private static function expandedSize(#[\SensitiveParameter] array $payload): int
+    {
+        // References can change the serialized layout. Laravel normally
+        // supplies plain arrays decoded from JSON, without references.
+        if (\ReflectionReference::fromArrayElement($payload, 'data')
+            || \ReflectionReference::fromArrayElement($payload['data'], 'command')) {
+            return strlen(serialize($payload));
+        }
+
+        // PHP stores each string with its decimal byte count. Substituting
+        // an empty string lets us account for the bytes and extra digits
+        // without copying the original ciphertext before decrypting it.
+        $length = strlen($payload['data']['command']);
+        $payload['data']['command'] = '';
+
+        return strlen(serialize($payload)) + $length + strlen((string) $length) - 1;
+    }
+
+    private static function checkSize(int $size): void
+    {
+        if ($size > self::LIMIT) {
+            throw new LengthException('Queue payload exceeds 32 MiB.');
+        }
+    }
+
+    private function compressedFrame(#[\SensitiveParameter] string $raw): ?string
+    {
+        $size = strlen($raw);
+        $packed = $this->codec === 'zstd'
+            ? $this->zstd()->_compress($raw)
+            : $this->lz4Compress($raw);
+
+        // Release discarded compressed bytes before constructing an IQ1
+        // fallback. An inner encrypted command never needs that fallback.
+        if ((self::HEADER + strlen($packed)) * 100 > $size * 95) {
+            return null;
+        }
+
+        return self::MAGIC.chr(array_search($this->codec, self::CODECS, true))
+            .pack('NN', $size, crc32($raw)).$packed;
     }
 
     /**
@@ -119,21 +157,29 @@ final class Codec
      * command before we handle any bytes. The false arguments bypass PHP
      * serialization at both boundaries, preserving Laravel's exact input.
      */
-    private function encodeEncrypted(array $payload, string $raw): string
+    private function encodeEncrypted(#[\SensitiveParameter] array $payload, int $size): ?string
     {
         $cipher = app(Encrypter::class);
-        $plain = $cipher->decrypt($payload['data']['command'], false);
-        $packed = $this->encode(['bytes' => $plain]);
-        if (self::compression($packed) !== 'none') {
-            $payload['data']['command'] = $cipher->encrypt($packed, false);
-            $body = serialize($payload);
-            if ((self::HEADER + strlen($body)) * 100 <= strlen($raw) * 95) {
-                // Use expanded size for delayed-job migration memory accounting.
-                return self::ENCRYPTED.$packed[3].pack('NN', strlen($raw), crc32($body)).$body;
-            }
+        $inner = ['bytes' => $cipher->decrypt($payload['data']['command'], false)];
+        self::validate($inner);
+        $raw = serialize($inner);
+        unset($inner);
+        self::checkSize(strlen($raw));
+        $packed = strlen($raw) >= $this->threshold ? $this->compressedFrame($raw) : null;
+        unset($raw);
+        if ($packed === null) {
+            return null;
         }
 
-        return self::MAGIC."\x00".pack('NN', strlen($raw), crc32($raw)).$raw;
+        // Replace rather than assign through a possible caller reference.
+        $data = array_replace($payload['data'], ['command' => $cipher->encrypt($packed, false)]);
+        $body = serialize(array_replace($payload, ['data' => $data]));
+        if ((self::HEADER + strlen($body)) * 100 > $size * 95) {
+            return null;
+        }
+
+        // Use expanded size for delayed-job migration memory accounting.
+        return self::ENCRYPTED.$packed[3].pack('NN', $size, crc32($body)).$body;
     }
 
     private function restoreEncrypted(array $payload, string $codec): array
@@ -150,6 +196,7 @@ final class Codec
         }
 
         $data = $this->decode($packed);
+        unset($packed);
         if (! is_string($data['bytes'] ?? null)) {
             throw new UnexpectedValueException('Invalid encrypted command body.');
         }
@@ -203,7 +250,13 @@ final class Codec
 
         self::validate($payload);
 
-        return $sealed ? $this->restoreEncrypted($payload, $codec) : $payload;
+        if ($sealed) {
+            unset($raw, $body);
+
+            return $this->restoreEncrypted($payload, $codec);
+        }
+
+        return $payload;
     }
 
     private static function validate(array $data, int $depth = 1): void

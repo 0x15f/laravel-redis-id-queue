@@ -319,4 +319,71 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
     }
 }
 
+// Verify the JSON snapshot across the object fast path, payload hooks and
+// the mature Laravel/Redis event APIs. No serialization hook may run twice.
+final class HookMetadata implements JsonSerializable
+{
+    public int $calls = 0;
+
+    public function jsonSerialize(): mixed
+    {
+        return ['calls' => ++$this->calls, 'level' => 1.0];
+    }
+}
+
+$queued = [];
+$migrated = [];
+$app['events']->listen(\Illuminate\Queue\Events\JobQueued::class, function ($event) use (&$queued) {
+    $queued[] = payload($event->payload);
+});
+$app['events']->listen(\Laravel\Horizon\Events\JobsMigrated::class, function ($event) use (&$migrated) {
+    foreach ($event->payloads as $body) {
+        check(payload($body->value) === $body->decoded, 'Migration emitted inconsistent JSON');
+        $migrated[] = $body->id();
+    }
+});
+
+$hook = [];
+\Illuminate\Queue\Queue::createPayloadUsing(function () use (&$hook) {
+    return $hook;
+});
+
+foreach (['redis-id-zstd', 'horizon-id-zstd'] as $name) {
+    $queue = $manager->connection($name);
+    $key = $queue->getQueue(null);
+    $probe = new CompressionProbe(str_repeat("multi/bÿte\0", 8192));
+    $object = new HookMetadata;
+    foreach ([['field' => 'simple'], ['extra' => $object], ['nested' => ['price' => 1.0]]] as $hook) {
+        $id = $queue->later(0, $probe);
+        $input = array_pop($queued);
+        $job = $queue->pop();
+        check($job->getJobId() === $id && $input['id'] === $id, 'ID mismatch');
+        check(strlen($job->member) === 22 && strlen($job->token) === 22, 'Non-compact ID or lease');
+        check(array_intersect_key($job->payload(), $input) === $input, 'Stored job differs from Laravel event');
+        if ($name === 'horizon-id-zstd') {
+            check(array_pop($migrated) === $id, 'Missing migration event');
+        }
+        $job->delete();
+    }
+    check($object->calls === 1, 'Hook metadata serialized more than once');
+    $hook = [];
+
+    // A worker can still drain pre-upgrade members and their original bytes.
+    $old = bin2hex(random_bytes(16));
+    $input['id'] = $input['uuid'] = (string) \Illuminate\Support\Str::uuid();
+    (new \IdQueue\Store($redis, $key))->push($old, (new Codec('none'))->encode($input), 1, null);
+    $job = $queue->pop();
+    check($job->member === $old && $job->attempts() === 2, 'Unable to reserve a hex member');
+    $job->delete();
+    drained($queue, $redis, $key);
+
+    try {
+        $queue->push(new CompressionProbe(str_repeat("\xff", 4096)));
+        throw new RuntimeException('Invalid UTF-8 was accepted');
+    } catch (\Illuminate\Queue\InvalidPayloadException $error) {
+        check($error->value['data']['commandName'] === CompressionProbe::class, 'Invalid payload context lost');
+    }
+    drained($queue, $redis, $key);
+}
+
 echo "PASS $checks checks\n";

@@ -1,0 +1,80 @@
+<?php
+
+declare(strict_types=1);
+
+use IdQueue\Codec;
+use Illuminate\Container\Container;
+use Illuminate\Contracts\Encryption\DecryptException;
+use Illuminate\Contracts\Encryption\Encrypter as Cipher;
+use Illuminate\Encryption\Encrypter;
+
+require ($argv[1] ?? throw new InvalidArgumentException('Pass the path to the Horizon checkout.')).'/vendor/autoload.php';
+require_once __DIR__.'/../src/Codec.php';
+
+function check(bool $ok, string $message): void
+{
+    if (! $ok) {
+        throw new RuntimeException($message);
+    }
+}
+
+$cipher = new Encrypter(random_bytes(32), 'aes-256-cbc');
+Container::getInstance()->instance(Cipher::class, $cipher);
+$payload = [
+    'job' => 'Illuminate\Queue\CallQueuedHandler@call',
+    'data' => ['commandName' => 'Order', 'command' => ''],
+    'nested' => ['a' => ["\0\xff", 123, false, null]],
+];
+
+foreach (['zstd', 'lz4'] as $name) {
+    $codec = new Codec($name, 0, true);
+    foreach ([1024, 4096, 65536, 1048576] as $length) {
+        $input = str_repeat("order\0\xff\n", intdiv($length, 8));
+        $payload['data']['command'] = $cipher->encrypt($input);
+        $original = serialize($payload);
+        $frame = $codec->encode($payload);
+        check(str_starts_with($frame, "IQ\x02") && Codec::compression($frame) === $name, 'Expected compression');
+        check(unpack('N', $frame, 4)[1] === strlen($original), 'Expanded byte count changed');
+        check(serialize($payload) === $original, 'Original command mutated');
+        $decoded = $codec->decode($frame);
+        check($cipher->decrypt($decoded['data']['command']) === $input, 'Command changed');
+        check($decoded['nested'] === $payload['nested'], 'Metadata changed');
+    }
+
+    // Application code can supply references even though Laravel JSON does not.
+    $referenced = $payload;
+    $command = $payload['data']['command'];
+    $referenced['data']['command'] = &$command;
+    $frame = $codec->encode($referenced);
+    check($command === $payload['data']['command'], 'Referenced command mutated');
+    check(unpack('N', $frame, 4)[1] === strlen(serialize($referenced)), 'Reference size changed');
+
+    // Both a rejected inner frame and a large outer envelope must preserve
+    // the exact original ciphertext in an uncompressed IQ1 fallback.
+    foreach ([[random_bytes(65536), ''], [str_repeat('x', 1024), str_repeat('y', 65536)]] as [$input, $metadata]) {
+        $fallback = $payload;
+        $fallback['data']['command'] = $cipher->encrypt($input);
+        $fallback['metadata'] = $metadata;
+        $frame = $codec->encode($fallback);
+        check(str_starts_with($frame, "IQ\x01\x00"), 'Expected uncompressed fallback');
+        check(substr($frame, 12) === serialize($fallback), 'Fallback altered the original bytes');
+    }
+
+    $bad = $payload;
+    $bad['data']['command'] = 'invalid';
+    try {
+        $codec->encode($bad);
+        throw new RuntimeException('Unauthenticated ciphertext accepted');
+    } catch (DecryptException) {
+    }
+}
+
+$payload['data']['command'] = str_repeat('x', 32 * 1024 * 1024);
+try {
+    $codec->encode($payload);
+    throw new RuntimeException('Oversized command accepted');
+} catch (LengthException) {
+    // Reject the expanded size before calling Laravel on invalid ciphertext.
+}
+
+echo "Encrypted codec size accounting, fallback and authentication passed\n";

@@ -1,0 +1,111 @@
+<?php
+
+// REDIS_PORT=16382 REDIS_CLIENT=phpredis php tests/store-performance.php /path/to/horizon
+
+declare(strict_types=1);
+
+use IdQueue\Script;
+use IdQueue\Store;
+use Illuminate\Redis\RedisManager;
+
+use function Orchestra\Testbench\container;
+
+function verify(bool $ok, string $why): void
+{
+    if (! $ok) {
+        throw new RuntimeException($why);
+    }
+}
+
+verify(getenv('REDIS_PORT') === '16382', 'Use a disposable Redis on loopback port 16382');
+verify(isset($argv[1]) && is_file($argv[1].'/vendor/autoload.php') && chdir($argv[1]), 'Pass the Horizon checkout');
+$loader = require 'vendor/autoload.php';
+$loader->addPsr4('IdQueue\\', __DIR__.'/../src/');
+$client = getenv('REDIS_CLIENT');
+verify(in_array($client, ['phpredis', 'predis'], true), 'Use PhpRedis or Predis');
+$app = container()->createApplication();
+set_exception_handler(static function (Throwable $e): never {
+    fwrite(STDERR, $e.PHP_EOL);
+    exit(1);
+});
+
+foreach ($client === 'predis' ? [true, false] : [true] as $exceptions) {
+    $prefix = 'poll:'.bin2hex(random_bytes(12)).':';
+    $config = ['host' => '127.0.0.1', 'port' => 16382, 'prefix' => $prefix];
+    if ($client === 'predis') {
+        $config['options'] = ['exceptions' => $exceptions];
+    }
+    $redis = (new RedisManager($app, $client, ['default' => $config]))->connection();
+    $base = 'idq:{'.bin2hex(random_bytes(8)).'}';
+    $store = new Store($redis, $base, true);
+
+    try {
+        // Migration and reservation are separate when there is work due.
+        verify($store->poll('idle', 60, 0, 1, true) === null, 'Empty queue requested migration');
+        $store->push('later', 'delayed job', 0, 10);
+        verify($store->poll('idle', 60, 9, 1, true) === null, 'Future job triggered migration');
+        $store->push('ready', 'now', 0, null);
+        verify($store->poll('early', 60, 10, 1, true) === ['migrated' => [['delayed job', 0]]], 'Due job skipped');
+        verify($store->counts() === [2, 0, 0], 'Reservation before migration event');
+        verify($store->reserve('old', 30) === ['ready', 'now', 0], 'FIFO ordering lost');
+        verify($store->poll('next', 60, 30, 1, false) === ['migrated' => []], 'Expired lease skipped');
+        verify($store->counts() === [2, 0, 0] && ! $store->ack('ready', 'old'), 'Expired lease survived');
+        $redis->hdel($base.':bodies', 'later');
+        verify($store->poll('current', 60, 30, 1, true) === ['later', 'delayed job', 0], 'Mirror fallback failed');
+        verify($redis->hget($base.':bodies', 'later') === 'delayed job', 'Body not repaired');
+        verify($store->ack('later', 'current', "header\n", 60), 'Missing receipt');
+        verify($redis->hget($base.':receipts', 'later') === "header\ndelayed job", 'Wrong receipt');
+        verify($store->poll('new', 60, 30, 1, true) === ['ready', 'now', 1], 'Attempt count lost');
+        verify($store->ack('ready', 'new'), 'Reservation lost');
+
+        $store->push('0', 'zero', 0, null);
+        verify($store->poll('numeric', 60, 30, 1, true) === ['0', 'zero', 0], 'Numeric ID mistaken for migration');
+        verify($store->ack('0', 'numeric'), 'Numeric ID not acknowledged');
+
+        $store->push('first', 'first due', 0, 30);
+        $store->push('second', 'second due', 0, 30);
+        $redis->set($base.':notify', 'not a list');
+        try {
+            $store->poll('invalid', 60, 30, 1, true);
+            throw new LogicException('Poll ignored wrong destination type');
+        } catch (Throwable $error) {
+            verify(str_contains($error->getMessage(), 'WRONGTYPE'), $error->getMessage());
+        }
+        $redis->del($base.':notify');
+        verify($store->counts() === [0, 2, 0], 'Partial migration before type failure');
+        foreach (['first', 'second'] as $id) {
+            verify($store->poll('batch', 60, 30, 1, true) === ['migrated' => [[$id.' due', 0]]], 'Batch limit ignored');
+            verify($store->reserve('batch', 60) === [$id, $id.' due', 0], 'Unexpected order after migration');
+            verify($store->ack($id, 'batch'), 'Batch reservation lost');
+        }
+
+        $store->push('broken', 'missing', 0, null);
+        $redis->hdel($base.':bodies', 'broken');
+        $redis->hdel($base.':mirror', 'broken');
+        try {
+            $store->poll('bad', 60, 30, 1, true);
+            throw new LogicException('Malformed job was not quarantined');
+        } catch (UnexpectedValueException $error) {
+            verify((bool) $redis->hexists($base.':quarantine', 'broken'), 'Quarantine missing');
+        }
+
+        // Use a unique script to exercise NOSCRIPT with both Predis error modes.
+        // A script error after a write must never replay the write.
+        $script = "-- $base\nredis.call('incr', KEYS[1]); return redis.call('llen', KEYS[1])";
+        foreach ([1, 2] as $expected) {
+            try {
+                Script::run($redis, $script, 1, "$base:probe");
+                throw new LogicException('Expected a Redis error');
+            } catch (Throwable $error) {
+                verify(str_contains($error->getMessage(), 'WRONGTYPE'), $error->getMessage());
+            }
+            verify((int) $redis->get("$base:probe") === $expected, 'Script skipped or replayed');
+        }
+        printf("PASS %s polling, lease expiry and script recovery, exceptions=%s\n", $client, $exceptions ? 'on' : 'off');
+    } finally {
+        $store->clear();
+        foreach ([':receipts', ':receipt-due', ':quarantine', ':probe'] as $suffix) {
+            $redis->del($base.$suffix);
+        }
+    }
+}

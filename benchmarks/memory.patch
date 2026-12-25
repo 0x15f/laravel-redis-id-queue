@@ -1,0 +1,31 @@
+--- horizon.php
++++ horizon.php
+@@ -139 +139 @@
+-if ($port !== 16385 || ! getenv('BENCH_REDIS_ID')
++if ($port !== 16386 || ! getenv('BENCH_REDIS_ID')
+@@ -287,0 +288,21 @@
++
++function sample(Redis $client, string $phase): void
++{
++    $info = $client->info('memory');
++    $rows = [];
++    // This is a dedicated, run-ID-checked container with a fixed batch size.
++    foreach ($client->keys('*') as $key) {
++        $label = preg_match('/^bench:horizon:[a-f0-9-]{36}$/D', $key) ? 'record' : $key;
++        $bytes = $client->rawCommand('MEMORY', 'USAGE', $key, 'SAMPLES', 0);
++        if (! is_int($bytes)) {
++            throw new RuntimeException('MEMORY USAGE failed');
++        }
++        $rows[$label] = ($rows[$label] ?? 0) + $bytes;
++    }
++    ksort($rows);
++    $sample = [$phase, $rows, array_sum($rows), $info['used_memory'],
++        $info['mem_clients_normal'], $info['used_memory_scripts']];
++    file_put_contents('php://stderr', json_encode($sample, JSON_THROW_ON_ERROR).PHP_EOL);
++}
++
++sample($client, 'before');
+@@ -288,0 +310 @@
++sample($client, 'queued');
+@@ -290,0 +313 @@
++sample($client, 'retained');

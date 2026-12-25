@@ -1,8 +1,18 @@
-# Validation for 0.3
+# Queue and Horizon validation
 
 These checks used disposable Redis instances, synthetic jobs and clean Laravel applications. They establish compatibility for the combinations below. Production traffic, network topology and failover policies can give different results.
 
-## Migration and retries
+## Performance changes after v0.3.0
+
+The [comparison with v0.3.0](Performance.md) covers both Redis clients, plain and encrypted jobs, compact Horizon and no monitored tags. The [polling benchmark](Polling.md) isolates idle workers, ready jobs and the cost of migrating due jobs. Redis permissions must include EVALSHA and EVAL. Applications should treat internal queue members and lease tokens as opaque strings.
+
+The standalone suites passed on Laravel 12.78, 13.48 and 13.49 with Horizon 5.52.0, plus the 13.48 fixture with the three proposed Horizon changes applied together. This included after-commit and rollback behavior, payload hook normalization, old and new identifiers, migrated event ordering, key rotation, missing decoders and script cache recovery. The three-primary cluster, pressure, planned promotion and forced primary outage tests passed with both clients on the locked 13.48 fixture.
+
+A separate mixed-version test ran one v0.3.0 and one candidate PHP process per Redis client. Each version enqueued an encrypted job. The other version reserved and released it, then the original worker drained the second attempt. Both could read the completed history. This covers the old 32-character queue members and the new 22-character members in both directions.
+
+The [concurrent delivery test](Soak.md) ran again with 10,000 jobs per client, including 5,000 encrypted jobs, 2,000 releases and one worker killed after reservation per client. No missing effects, duplicate effects, pending receipts, live timers or leftover queue keys were observed. All 20,000 dashboard records passed verification. See the [PhpRedis results](../results/perf-soak-phpredis.json) and [Predis results](../results/perf-soak-predis.json). To repeat this shorter run, use 10000 as the job count in the linked test instructions. The run checks correctness during worker recovery. Its durations include forced exits and ledger writes and are unsuitable for direct comparisons with the paired benchmarks.
+
+## Migration and retries for 0.3
 
 | Environment | What passed |
 | --- | --- |

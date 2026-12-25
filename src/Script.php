@@ -4,6 +4,8 @@ namespace IdQueue;
 
 use IdQueue\Compatibility\Framework;
 use Illuminate\Redis\Connections\Connection;
+use Predis\Response\ErrorInterface;
+use Predis\Response\ServerException;
 use RuntimeException;
 
 final class Script
@@ -15,21 +17,46 @@ final class Script
     public static function run(Connection $connection, string $script, int $keys, mixed ...$args): mixed
     {
         if (Framework::isCluster($connection)) {
-            return ClusterRecovery::run($connection, fn () => self::execute($connection, $script, $keys, ...$args));
+            return ClusterRecovery::run($connection, fn () => self::execute($connection, $script, $keys, $args));
         }
 
-        return self::execute($connection, $script, $keys, ...$args);
+        return self::execute($connection, $script, $keys, $args);
     }
 
-    private static function execute(Connection $connection, string $script, int $keys, mixed ...$args): mixed
+    private static function execute(Connection $connection, string $script, int $keys, array $args): mixed
     {
         $client = $connection->client();
 
+        // Only cache small, fixed scripts. Bound retention in long-lived workers.
+        static $digests = [];
+        if (! isset($digests[$script])) {
+            $digest = sha1($script);
+            if (count($digests) < 32 && strlen($script) <= 8192) {
+                $digests[$script] = $digest;
+            }
+        } else {
+            $digest = $digests[$script];
+        }
+
         if (! $client instanceof \Redis && ! $client instanceof \RedisCluster) {
-            // Skip Laravel's command_retries for writes with unknown outcomes.
-            // Predis can return an error object instead of throwing.
+            // Skip Laravel's command_retries. Predis can report a cold script
+            // cache either as an exception or as an error response.
+            try {
+                $result = $client->evalsha($digest, $keys, ...$args);
+                if (! $result instanceof ErrorInterface) {
+                    return $result;
+                }
+                if (! str_starts_with($result->getMessage(), 'NOSCRIPT ')) {
+                    throw new RuntimeException($result->getMessage());
+                }
+            } catch (ServerException $e) {
+                if (! str_starts_with($e->getMessage(), 'NOSCRIPT ')) {
+                    throw $e;
+                }
+            }
+
             $result = $client->eval($script, $keys, ...$args);
-            if ($result instanceof \Predis\Response\ErrorInterface) {
+            if ($result instanceof ErrorInterface) {
                 throw new RuntimeException($result->getMessage());
             }
 
@@ -38,17 +65,17 @@ final class Script
 
         $client->clearLastError();
         try {
-            $result = $client->evalSha(sha1($script), $args, $keys);
+            $result = $client->evalSha($digest, $args, $keys);
             $error = $client->getLastError();
 
             if (! $error) {
                 return $result;
             }
-            if (! str_starts_with($error, 'NOSCRIPT')) {
+            if (! str_starts_with($error, 'NOSCRIPT ')) {
                 throw new RuntimeException($error);
             }
         } catch (\RedisException|\RedisClusterException $e) {
-            if (! str_starts_with($e->getMessage(), 'NOSCRIPT')) {
+            if (! str_starts_with($e->getMessage(), 'NOSCRIPT ')) {
                 throw $e;
             }
         }

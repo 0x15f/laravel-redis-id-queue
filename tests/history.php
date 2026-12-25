@@ -164,6 +164,18 @@ $current->fire();
 verify($jobs->getJobs([$parent])->sole()->status === 'completed', 'Stale attempt prevented completion');
 verify($jobs->findFailed($parent) === null, 'Stale failure appeared as retryable');
 
+// Missing history must not consume a position. Repeated UUIDs retain
+// independent indexes and do not expose the internal attempt counter.
+verify($jobs->getJobs([])->isEmpty(), 'Empty dashboard page returned records');
+$absent = (string) Str::uuid();
+$page = $jobs->getJobs([$absent, $parent, $absent, $parent], 15);
+verify($page->pluck('index')->all() === [15, 16], 'Duplicate history lost its page position');
+foreach ($page as $item) {
+    verify($item->id === $parent && ! property_exists($item, 'iq_attempts'), 'Incorrect dashboard fields');
+    $data = json_decode($item->payload, true, flags: JSON_THROW_ON_ERROR);
+    verify($data['attempts'] === 1, 'Unexpected attempt count in repeated history');
+}
+
 $r->del($parent);
 $jobs->storeRetryReference($parent, (string) Str::uuid());
 verify(! $r->exists($parent), 'Late retry recreated an expired parent without TTL');

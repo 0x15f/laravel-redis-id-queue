@@ -5,6 +5,7 @@ namespace IdQueue;
 use IdQueue\Compatibility\Framework;
 use IdQueue\Compatibility\InspectsQueues;
 use Illuminate\Queue\Attributes\Delay;
+use Illuminate\Queue\InvalidPayloadException;
 use Illuminate\Queue\RedisQueue;
 use Illuminate\Support\Collection;
 use Laravel\Horizon\Events\JobDeleted;
@@ -60,6 +61,12 @@ final class IdQueue extends RedisQueue
         return new Store($this->getConnection(), $this->getQueue($queue), (bool) ($this->config['mirror_bodies'] ?? false));
     }
 
+    /** Printable 128-bit identifiers. Older 32-character hex members remain opaque. */
+    private static function identifier(): string
+    {
+        return strtr(substr(base64_encode(random_bytes(16)), 0, 22), '+/', '-_');
+    }
+
     private function event($queue, object $event): void
     {
         $this->container['events']->dispatch(
@@ -69,8 +76,13 @@ final class IdQueue extends RedisQueue
 
     protected function createPayloadArray($job, $queue, $data = '')
     {
-        $value = parent::createPayloadArray($job, $queue, $data);
-        $value['id'] = $value['uuid'] ?? $value['id'];
+        // RedisQueue generates a second random ID. We already use the UUID
+        // for Horizon, and each dispatch has a separate private Redis member.
+        $value = is_object($job)
+            ? $this->createObjectPayload($job, $queue)
+            : $this->createStringPayload($job, $queue, $data);
+        $value['id'] = $value['uuid'] ?? $this->getRandomId();
+        $value['attempts'] = 0;
 
         return $value;
     }
@@ -105,12 +117,58 @@ final class IdQueue extends RedisQueue
 
     private function dispatchToStore($job, $data, $queue, $delay)
     {
-        // Laravel queueing events and Horizon still expect their JSON API.
-        $json = $this->createPayload($job, $this->getQueue($queue), $data, $delay);
+        $key = $this->getQueue($queue);
+        $decoded = null;
+        if (is_object($job) && ! $job instanceof \Closure) {
+            // Keep Laravel's original JSON for events. Reuse the array for
+            // large commands only when JSON would round-trip it unchanged.
+            $value = $this->createPayloadArray($job, $key, $data);
+            $value['delay'] = isset($delay) ? $this->secondsUntil($delay) : null;
+            $json = json_encode($value, JSON_UNESCAPED_UNICODE);
+            if ($json === false) {
+                throw new InvalidPayloadException(sprintf(
+                    'Unable to JSON encode payload for job [%s] on queue [%s]. Error (%d): %s',
+                    $value['displayName'] ?? 'unknown', $key, json_last_error(), json_last_error_msg()
+                ), $value);
+            }
+            if (strlen($json) >= 4096 && self::canReusePayload($value)) {
+                $decoded = $value;
+            }
+            unset($value);
+        } else {
+            $json = $this->createPayload($job, $key, $data, $delay);
+        }
 
-        return $this->enqueueUsing($job, $json, $queue, $delay,
-            fn ($json, $queue, $delay) => $this->write($json, $queue, $delay, $job)
-        );
+        try {
+            return $this->enqueueUsing($job, $json, $queue, $delay,
+                function ($json, $queue, $delay) use ($job, &$decoded) {
+                    return $this->write($json, $queue, $delay, $job, $decoded);
+                }
+            );
+        } finally {
+            // A transaction can retain the callback until commit. Keep just
+            // Laravel's JSON snapshot in that case, and let it decide timing.
+            $decoded = null;
+        }
+    }
+
+    private static function canReusePayload(array $payload, bool $topLevel = true): bool
+    {
+        // Hooks may add objects, references, floats or nested metadata that
+        // JSON normalizes. In those cases use the framework's JSON snapshot.
+        foreach ($payload as $key => $value) {
+            if (\ReflectionReference::fromArrayElement($payload, $key)) {
+                return false;
+            }
+            if ($value === null || is_string($value) || is_int($value) || is_bool($value)) {
+                continue;
+            }
+            if (! $topLevel || $key !== 'data' || ! is_array($value) || ! self::canReusePayload($value, false)) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public function pushRaw($payload, $queue = null, array $options = [])
@@ -122,13 +180,19 @@ final class IdQueue extends RedisQueue
         return $this->write($payload, $queue, null, null);
     }
 
-    private function write($json, $queue, $delay, $job)
+    private function write($json, $queue, $delay, $job, ?array &$decoded = null)
     {
+        // Release the callback's copy before Horizon adds tags and timestamps.
+        $value = $decoded;
+        $decoded = null;
         if ($this->horizon) {
-            $prepared = (new JobPayload($json))->prepare($job);
-            $json = $prepared->value;
+            $prepared = new JobPayload($value === null ? $json : '{}');
+            if ($value !== null) {
+                $prepared->decoded = $value;
+            }
+            $prepared->prepare($job);
             $value = $prepared->decoded;
-        } else {
+        } elseif ($value === null) {
             $value = json_decode($json, true, flags: JSON_THROW_ON_ERROR);
         }
 
@@ -149,7 +213,7 @@ final class IdQueue extends RedisQueue
         }
 
         $this->store($queue)->push(
-            bin2hex(random_bytes(16)), $body, (int) ($value['attempts'] ?? 0),
+            self::identifier(), $body, (int) ($value['attempts'] ?? 0),
             $delay === null ? null : $this->availableAt($delay)
         );
 
@@ -183,26 +247,41 @@ final class IdQueue extends RedisQueue
         return $this->readLegacy ? $this->popEither($queue, $index) : $this->popId($queue, $index);
     }
 
+    private function publishMigration($queue, array $due): void
+    {
+        if (! $this->horizon || ! $due) {
+            return;
+        }
+
+        // JobsMigrated normally decodes every JSON string. We already have
+        // the arrays and need JSON only for listeners using the raw value.
+        $migration = new JobsMigrated([]);
+        $name = $this->name($queue);
+        foreach ($due as $pair) {
+            try {
+                $payload = new JobPayload('{}');
+                $payload->decoded = $this->codec->decode($pair[0]);
+                $payload->decoded['attempts'] = (int) $pair[1];
+                $payload->value = json_encode($payload->decoded, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+                $migration->payloads->push(new DashboardPayload($payload, $this->getConnectionName(), $name));
+            } catch (Throwable $error) {
+                // A corrupt body will be quarantined on reservation.
+                report($error);
+            }
+        }
+        $this->event($queue, $migration);
+    }
+
     private function popId($queue, $index)
     {
         $store = $this->store($queue);
-        $due = $store->migrate($this->currentTime(), max(1, $this->migrationBatchSize), $this->horizon);
-
-        if ($this->horizon && $due) {
-            $events = [];
-            foreach ($due as $pair) {
-                try {
-                    $events[] = $this->expanded($pair);
-                } catch (Throwable $error) {
-                    // A corrupt body will be quarantined on reservation.
-                    report($error);
-                }
-            }
-            $migration = new JobsMigrated($events);
-            $migration->payloads = $migration->payloads->map(fn ($payload) =>
-                new DashboardPayload($payload, $this->getConnectionName(), $this->name($queue))
-            );
-            $this->event($queue, $migration);
+        $now = $this->currentTime();
+        $token = self::identifier();
+        $item = $store->poll($token, $now + $this->retryAfter, $now, max(1, $this->migrationBatchSize), $this->horizon);
+        if (isset($item['migrated'])) {
+            $this->publishMigration($queue, $item['migrated']);
+            unset($item);
+            $item = $store->reserve($token, $this->currentTime() + $this->retryAfter);
         }
 
         $block = $index === 0 && ! $this->secondaryQueueHadJob;
@@ -210,8 +289,6 @@ final class IdQueue extends RedisQueue
             $this->secondaryQueueHadJob = false;
         }
 
-        $token = bin2hex(random_bytes(16));
-        $item = $store->reserve($token, $this->currentTime() + $this->retryAfter);
         if (! $item && $block && $this->blockFor !== null && $store->block($this->blockFor)) {
             $item = $store->reserve($token, $this->currentTime() + $this->retryAfter);
         }
@@ -224,8 +301,10 @@ final class IdQueue extends RedisQueue
         }
 
         [$id, $body, $attempts] = $item;
+        unset($item);
         try {
             $value = $store->decode($this->codec, $id, $token, $body);
+            unset($body);
             $value['attempts'] = (int) $attempts;
         } catch (\UnexpectedValueException|\LengthException $error) {
             $store->quarantine($id, $token);

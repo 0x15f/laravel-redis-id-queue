@@ -77,14 +77,60 @@ LUA, 5, $this->base.':bodies', $this->base.':attempts',
         }
     }
 
-    /** @return array{string, string, int}|null ID, body and pre-reservation attempts. */
-    public function reserve(string $token, int $deadline): ?array
-    {
-        $item = $this->run(<<<'LUA'
+    // A nil Lua result means nothing was due. An empty table means jobs
+    // moved without payloads, which still requires a separate reservation.
+    private const MIGRATE = <<<'LUA'
+local function migrate(delayed, now, limit, withBodies)
+    local ready, bodies, attempts, reserved, leases, notify, mirror = unpack(KEYS, 1, 7)
+    local sources, due = {delayed, reserved}, {}
+    for i = 1, 2 do
+        due[i] = redis.call('zrangebyscore', sources[i], '-inf', now, 'limit', 0, limit)
+    end
+    if #due[1] + #due[2] == 0 then return nil end
+    local moved = {}
+    -- Preflight both destinations before moving the first item in either batch.
+    redis.call('llen', ready)
+    redis.call('llen', notify)
+    if #due[2] > 0 then redis.call('hlen', leases) end
+    if withBodies then
+        redis.call('hlen', bodies)
+        redis.call('hlen', attempts)
+        redis.call('hlen', mirror)
+    end
+    -- Each source gets its own budget, so a delayed backlog cannot starve
+    -- expired leases. Let one oversized job through per source to ensure progress.
+    for i = 1, 2 do
+        local bytes = 0
+        for _, id in ipairs(due[i]) do
+            if withBodies then
+                local body = redis.call('hget', bodies, id) or redis.call('hget', mirror, id)
+                if body then
+                    local size = #body
+                    if size >= 12 and string.sub(body, 1, 2) == 'IQ' then
+                        -- The frame stores its uncompressed length as a big-endian uint32.
+                        local a, b, c, d = string.byte(body, 5, 8)
+                        size = math.max(size, ((a * 256 + b) * 256 + c) * 256 + d)
+                    end
+                    if bytes > 0 and bytes + size > 2097152 then break end
+                    bytes = bytes + size
+                    moved[#moved + 1] = {body, tonumber(redis.call('hget', attempts, id)) or 0}
+                end
+            end
+            redis.call('rpush', ready, id)
+            redis.call('zrem', sources[i], id)
+            if i == 2 then redis.call('hdel', leases, id) end
+            redis.call('rpush', notify, 1)
+        end
+    end
+    return moved
+end
+LUA;
+
+    private const RESERVE = <<<'LUA'
 local id = redis.call('lindex', KEYS[1], 0)
 if not id then return nil end
 local notified = redis.call('llen', KEYS[6])
-redis.call('zcard', KEYS[4])
+if not ARGV[4] then redis.call('zcard', KEYS[4]) end
 redis.call('hlen', KEYS[5])
 redis.call('hlen', KEYS[3])
 local body = redis.call('hget', KEYS[2], id)
@@ -111,10 +157,47 @@ if notified > redis.call('llen', KEYS[1]) then
     redis.call('lpop', KEYS[6])
 end
 return result
-LUA, 8, $this->base, $this->base.':bodies', $this->base.':attempts',
+LUA;
+
+    private const POLL = self::MIGRATE."\n".<<<'LUA'
+local moved = migrate(KEYS[9], ARGV[4], ARGV[5], ARGV[6] == '1')
+if moved then return {0, moved} end
+LUA
+        ."\n".self::RESERVE;
+
+    /**
+     * A migration must reach Horizon before this worker reserves a job.
+     * Otherwise the same script can reserve the next ready job immediately.
+     *
+     * @return array{string, string, int}|array{migrated: list<array{string, int}>}|null
+     */
+    public function poll(string $token, int $deadline, int $now, int $limit, bool $withBodies): ?array
+    {
+        if ($limit < 1) {
+            throw new InvalidArgumentException('Migration batch size must be positive.');
+        }
+
+        $item = $this->run(self::POLL, 9, $this->base, $this->base.':bodies', $this->base.':attempts',
+            $this->base.':reserved', $this->base.':leases', $this->base.':notify',
+            $this->base.':mirror', $this->base.':quarantine', $this->base.':delayed',
+            $token, $deadline, (int) $this->mirrorBodies, $now, $limit, (int) $withBodies);
+
+        // IDs from Redis lists are bulk strings, so integer zero is unambiguous.
+        return ($item[0] ?? null) === 0 ? ['migrated' => $item[1]] : $this->reservation($item);
+    }
+
+    /** @return array{string, string, int}|null ID, body and pre-reservation attempts. */
+    public function reserve(string $token, int $deadline): ?array
+    {
+        $item = $this->run(self::RESERVE, 8, $this->base, $this->base.':bodies', $this->base.':attempts',
             $this->base.':reserved', $this->base.':leases', $this->base.':notify',
             $this->base.':mirror', $this->base.':quarantine', $token, $deadline, (int) $this->mirrorBodies);
 
+        return $this->reservation($item);
+    }
+
+    private function reservation(array|false|null $item): ?array
+    {
         if ($item && count($item) === 1) {
             throw new UnexpectedValueException("Missing queue body for {$item[0]}. ID moved to quarantine.");
         }
@@ -233,50 +316,11 @@ LUA, 3, $this->base.':leases', $this->base.':reserved', $this->base.':delayed',
             throw new InvalidArgumentException('Migration batch size must be positive.');
         }
 
-        return $this->run(<<<'LUA'
-local moved, due = {}, {}
-for i = 1, 2 do
-    due[i] = redis.call('zrangebyscore', KEYS[i], '-inf', ARGV[1], 'limit', 0, ARGV[2])
-end
-if #due[1] + #due[2] == 0 then return moved end
--- Preflight both destinations before moving the first item in either batch.
-redis.call('llen', KEYS[6])
-redis.call('llen', KEYS[7])
-if #due[2] > 0 then redis.call('hlen', KEYS[5]) end
-if ARGV[3] == '1' then
-    redis.call('hlen', KEYS[3])
-    redis.call('hlen', KEYS[4])
-    redis.call('hlen', KEYS[8])
-end
--- Each source gets its own budget, so a delayed backlog cannot starve
--- expired leases. Let one oversized job through per source to ensure progress.
-for i = 1, 2 do
-    local bytes = 0
-    for _, id in ipairs(due[i]) do
-        if ARGV[3] == '1' then
-            local body = redis.call('hget', KEYS[3], id) or redis.call('hget', KEYS[8], id)
-            if body then
-                local size = #body
-                if size >= 12 and string.sub(body, 1, 2) == 'IQ' then
-                    -- The v1 frame stores its uncompressed length as a big-endian uint32.
-                    local a, b, c, d = string.byte(body, 5, 8)
-                    size = math.max(size, ((a * 256 + b) * 256 + c) * 256 + d)
-                end
-                if bytes > 0 and bytes + size > 2097152 then break end
-                bytes = bytes + size
-                moved[#moved + 1] = {body, tonumber(redis.call('hget', KEYS[4], id)) or 0}
-            end
-        end
-        redis.call('rpush', KEYS[6], id)
-        redis.call('zrem', KEYS[i], id)
-        if i == 2 then redis.call('hdel', KEYS[5], id) end
-        redis.call('rpush', KEYS[7], 1)
-    end
-end
-return moved
-LUA, 8, $this->base.':delayed', $this->base.':reserved', $this->base.':bodies',
-            $this->base.':attempts', $this->base.':leases', $this->base, $this->base.':notify',
-            $this->base.':mirror', $now, $limit, (int) $withBodies);
+        $script = self::MIGRATE."\nreturn migrate(KEYS[8], ARGV[1], ARGV[2], ARGV[3] == '1') or {}";
+
+        return $this->run($script, 8, $this->base, $this->base.':bodies', $this->base.':attempts',
+            $this->base.':reserved', $this->base.':leases', $this->base.':notify',
+            $this->base.':mirror', $this->base.':delayed', $now, $limit, (int) $withBodies);
     }
 
     /** @return array{int, int, int} Pending, delayed and reserved. */

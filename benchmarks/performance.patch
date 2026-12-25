@@ -1,0 +1,83 @@
+--- horizon.php
++++ horizon.php
+@@ -14 +14 @@
+-final class CompressionBenchJob
++class CompressionBenchJob implements \Illuminate\Contracts\Queue\ShouldQueue
+@@ -36,0 +37,2 @@
++final class EncryptedBenchJob extends CompressionBenchJob implements \Illuminate\Contracts\Queue\ShouldBeEncrypted {}
++
+@@ -67,0 +70,2 @@
++$encrypted = getenv('BENCH_ENCRYPTED') === '1';
++$jobClass = $encrypted ? EncryptedBenchJob::class : CompressionBenchJob::class;
+@@ -97 +101,2 @@
+-    'REDIS_CLIENT' => 'phpredis', 'REDIS_PREFIX' => 'bench:queue:', 'HORIZON_PREFIX' => 'bench:horizon:',
++    'APP_KEY' => 'base64:'.base64_encode(random_bytes(32)),
++    'REDIS_CLIENT' => getenv('REDIS_CLIENT'), 'REDIS_PREFIX' => 'bench:queue:', 'HORIZON_PREFIX' => 'bench:horizon:',
+@@ -111,0 +117 @@
++    'compress_encrypted' => true,
+@@ -114,2 +120,3 @@
+-if (config('database.redis.client') !== 'phpredis') {
+-    throw new RuntimeException('Expected phpredis');
++$transport = getenv('REDIS_CLIENT');
++if (! in_array($transport, ['phpredis', 'predis'], true) || config('database.redis.client') !== $transport) {
++    throw new RuntimeException('Unexpected transport');
+@@ -125,3 +132,19 @@
+-$client = $redis->client();
+-if ($client->getHost() !== '127.0.0.1' || $client->getPort() !== $port || $client->getDBNum() !== 0) {
+-    throw new RuntimeException('Unexpected Redis client endpoint');
++$expectedClient = $transport === 'phpredis' ? Redis::class : \Predis\Client::class;
++if (! $redis->client() instanceof $expectedClient || ! app('redis')->connection('horizon')->client() instanceof $expectedClient) {
++    throw new RuntimeException('Unexpected Redis client');
++}
++// Identify the isolated process before clearing it, independently of the tested transport.
++$client = new Redis;
++$client->connect('127.0.0.1', $port);
++if ($port !== 16385 || ! getenv('BENCH_REDIS_ID')
++    || $client->info('server')['run_id'] !== getenv('BENCH_REDIS_ID')
++    || $codec !== 'zstd' || $monitored) {
++    throw new RuntimeException('Unexpected disposable Redis or queue settings');
++}
++foreach ([Codec::class, \IdQueue\IdQueue::class, \IdQueue\DashboardRepository::class, \IdQueue\Script::class] as $class) {
++    if (dirname((new ReflectionClass($class))->getFileName()) !== realpath(__DIR__.'/../src')) {
++        throw new RuntimeException('Queue class loaded from outside the snapshot');
++    }
++}
++if (! $client->rawCommand('SCRIPT', 'FLUSH', 'SYNC')) {
++    throw new RuntimeException('Unable to reset the disposable script cache');
+@@ -155 +178 @@
+-    $jobs[] = new CompressionBenchJob($data, $i);
++    $jobs[] = new $jobClass($data, $i);
+@@ -171 +194,2 @@
+-    if (CompressionBenchJob::$done !== $count || $queue->size() !== 0) {
++    if (CompressionBenchJob::$done !== $count || $queue->size() !== 0
++        || app(\Laravel\Horizon\Stopwatch::class)->timers !== []) {
+@@ -174 +198 @@
+-    foreach ([':bodies', ':attempts', ':leases'] as $suffix) {
++    foreach ([':bodies', ':attempts', ':leases', ':quarantine'] as $suffix) {
+@@ -186,2 +210,2 @@
+-// This phase includes JSON parsing and verification of each serialized job and its index.
+-$readDashboard = function () use ($repo, &$ids, $expected) {
++// Verify serialized command hashes outside the timed dashboard read.
++$readDashboard = function (bool $check = false) use ($repo, &$ids, $expected, $encrypted) {
+@@ -198 +222,2 @@
+-                || ! is_string($command) || hash('xxh3', $command) !== $expected[$index]) {
++                || ! is_string($command) || str_starts_with($command, 'O:') === $encrypted
++                || ($check && hash('xxh3', $encrypted ? app('encrypter')->decrypt($command) : $command) !== $expected[$index])) {
+@@ -230,0 +256,9 @@
++    if ($bytes !== app('redis')->connection('horizon')->hget($ids[$i], 'payload')) {
++        throw new RuntimeException('Queue and dashboard bodies differ');
++    }
++    $decoded = (new Codec('none'))->decode($bytes);
++    $command = $decoded['data']['command'];
++    if ($decoded['id'] !== $ids[$i] || str_starts_with($command, 'O:') === $encrypted
++        || hash('xxh3', $encrypted ? app('encrypter')->decrypt($command) : $command) !== $expected[$i]) {
++        throw new RuntimeException('Incorrect queued command');
++    }
+@@ -241 +275 @@
+-unset($id, $bytes, $actual, $payload);
++unset($id, $bytes, $actual, $payload, $decoded, $command);
+@@ -257,0 +292 @@
++$readDashboard(true);
+@@ -260 +295 @@
+-echo json_encode(compact('mode', 'codec', 'kind', 'size', 'n', 'repeat', 'monitored', 'compressed',
++echo json_encode(compact('mode', 'transport', 'encrypted', 'codec', 'kind', 'size', 'n', 'repeat', 'monitored', 'compressed',

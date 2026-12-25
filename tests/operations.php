@@ -22,6 +22,21 @@ chdir($argv[1]);
 $loader = require 'vendor/autoload.php';
 $loader->addPsr4('IdQueue\\', __DIR__.'/../src/');
 
+final class TransactionProbe
+{
+    public int $checks = 0;
+
+    public function __isset(string $key): bool
+    {
+        return $key === 'afterCommit' && ++$this->checks === 1;
+    }
+
+    public function __get(string $key): bool
+    {
+        return $key === 'afterCommit';
+    }
+}
+
 final class CommitProbe implements ShouldQueue
 {
     use Queueable;
@@ -64,6 +79,13 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         'codec' => 'zstd', 'after_commit' => true, 'retry_after' => 90,
     ]]);
     $queue = app('queue')->connection($driver);
+    $db->beginTransaction();
+    $probe = new TransactionProbe;
+    $queue->push($probe, '', $route);
+    verify($probe->checks === 1 && $queue->size($route) === 0, 'Transaction decision was evaluated twice');
+    $db->rollBack();
+    verify($queue->size($route) === 0, 'Rolled back probe was enqueued');
+
     foreach (['rollback', 'commit'] as $action) {
         $db->beginTransaction();
         Bus::dispatch((new CommitProbe(str_repeat($action, 1000)))->onConnection($driver)->onQueue($route));

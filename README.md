@@ -23,7 +23,7 @@ In the [original size and tag benchmarks](BENCHMARK.md), 64 KiB synthetic catalo
 
 Small jobs containing only a model ID can use **more Redis memory** because of the extra bookkeeping. Encrypted compression adds CPU work on dispatch, reservation and dashboard reads. See the [encrypted-job measurements](docs/EncryptedBenchmarks.md) and [cost of recovery options](docs/Overhead.md) before sizing workers and Redis.
 
-See [what was tested before release](docs/Validation.md) for migration and failover coverage, including known limitations.
+See the [performance comparison with v0.3.0](docs/Performance.md) and [validation report](docs/Validation.md) for migration and failover coverage, including known limitations.
 
 ## Requirements
 

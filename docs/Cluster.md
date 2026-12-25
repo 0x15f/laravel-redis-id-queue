@@ -39,7 +39,7 @@ Horizon 5.52.0 adds a hash tag automatically if the prefix lacks one. The compac
 - **Mirrors share the queue slot.** A second body hash can repair damage to the first hash. Both copies can disappear together if a primary loses data. Plan for replicas, persistence, no eviction and enough headroom on each primary. Replication lag can still lose an acknowledged write during failover.
 - **Inspection visits all primaries.** Queue-wide totals and job listings use SCAN on each primary. They can be expensive and are approximate during concurrent writes or slot migration. Prefer checking a single named queue on hot paths.
 
-PhpRedis sends EVALSHA to the primary owning the keys and falls back to EVAL on NOSCRIPT. Predis uses EVAL. Avoid automatic retries of ambiguous writes after network errors. A disconnected producer may have dispatched a job successfully even if it received no reply.
+PhpRedis and Predis send EVALSHA to the primary owning the keys and fall back to EVAL on NOSCRIPT. Check that Redis ACLs permit EVALSHA and EVAL before upgrading. Avoid automatic retries of ambiguous writes after network errors. A disconnected producer may have dispatched a job successfully even if it received no reply.
 
 ## Test coverage
 
