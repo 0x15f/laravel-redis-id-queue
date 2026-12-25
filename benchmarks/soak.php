@@ -84,13 +84,24 @@ function connectApp(string $prefix): array
         config('database.redis.horizon.options.prefix') === "$prefix:dashboard:", 'Invalid prefix');
     config([
         'id-queue.dashboard' => true,
+        'id-queue.reuse_pending' => getenv('SOAK_REUSE_PENDING') === '1',
         'queue.connections.soak' => [
             'driver' => 'horizon-id', 'connection' => 'default', 'queue' => CHANNEL,
             'retry_after' => 4, 'codec' => 'zstd', 'required_codecs' => ['zstd'],
-            'compress_encrypted' => true, 'dashboard_receipts' => true, 'mirror_bodies' => true,
+            'compress_encrypted' => true, 'mirror_bodies' => true,
+            'dashboard_receipts' => getenv('SOAK_REUSE_PENDING') !== '1',
         ],
     ]);
     $app->register(\IdQueue\ServiceProvider::class);
+
+    if (config('id-queue.reuse_pending')) {
+        $app['events']->listen(\Laravel\Horizon\Events\JobPending::class, static function ($event) {
+            $frame = $event->payload->frame();
+            if (strlen($frame) >= 512) {
+                check($event->payload->pendingKey() !== null, 'Expected a reusable Horizon frame');
+            }
+        });
+    }
 
     return [app('redis')->connection(), app('queue')->connection(CHANNEL)];
 }
@@ -316,6 +327,8 @@ try {
     $means = auditHistory($audit, $queue, $jobs);
     echo json_encode([
         'client' => config('database.redis.client'), 'jobs' => $jobs,
+        'reuse_pending' => config('id-queue.reuse_pending'),
+        'dashboard_receipts' => config('queue.connections.soak.dashboard_receipts'),
         'encrypted' => intdiv($jobs, 2), 'released' => intdiv($jobs, 5), 'crashed_after_reserve' => 1,
         'delayed' => intdiv($jobs - 1, 17), 'elapsed_seconds' => round($elapsed, 3),
         'completed_per_second' => round($jobs / $elapsed, 1), 'processes' => $processes,

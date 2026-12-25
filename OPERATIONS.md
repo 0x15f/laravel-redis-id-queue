@@ -38,6 +38,19 @@ Keep `block_for` at its default of `null` or choose a finite positive interval. 
 
 **Invalid queue payload.** With [mirroring](docs/Storage.md) enabled, the worker first tries to repair a missing or damaged body. A failed validation with no usable copy moves the body to `:quarantine`. The worker raises an exception and the job leaves normal processing. Clearing the queue preserves this hash. Restrict access to it as you would to job data. Preserve a copy before investigating and check application logs for earlier attempts. After checking for prior side effects, use the original application data to dispatch a replacement if needed. There is no automatic replay from quarantine.
 
+## Reuse a pending Horizon payload
+
+Set `ID_QUEUE_REUSE_PENDING=true` to let Redis copy the pending Horizon record’s encoded payload into the queue during dispatch. This saves one upload of the body. The queue and Horizon still own separate copies, so trimming history cannot delete queued work. Mirrored bodies and encrypted jobs use the same encoded bytes. No job changes are required.
+
+Use this option only on a trusted standalone Redis deployment where compact Horizon storage and the queue use the same named Redis connection. Verify that the queue’s Redis user can run `EVALSHA` and `EVAL` with **both** prefixes in one call and can read the pending payload. Leave the option off if your ACLs isolate these namespaces. Test dispatch, worker processing and dashboard reads in staging. Compare [traffic and CPU](docs/Performance.md#when-to-reuse-pending-payloads) under load before enabling it for all producers.
+
+- The copy applies to encoded bodies of 512 bytes through 1 MiB when Horizon stores the pending record first. Standard PhpRedis and Predis clients are supported. Redis Cluster, separate connection names, unsupported client configurations and bodies outside this range keep sending the body with the queue insert.
+- With dashboard receipts enabled, ordinary dispatches write to the queue first and skip the copy. A raw retry can still write to Horizon first. Keep receipts enabled if you rely on them for recovery.
+- An enqueue script checks the length and SHA-1 fingerprint of the pending bytes. This detects stale data in trusted storage. It provides no authentication. If the record is missing, unreadable or different, the script returns before writing and the producer sends the original bytes. If the script cache is cold, an explicit `NOSCRIPT` allows the client to send the script.
+- A rejected insertion or lost reply can raise an exception. Check queue and dashboard state before retrying an ambiguous write. The two writes remain separate, and a failed dispatch can leave a pending Horizon record.
+
+The default is `false`. To roll back, set `ID_QUEUE_REUSE_PENDING=false`. After either change, rebuild cached configuration if applicable and restart long-lived producers and workers. No data migration is needed.
+
 ## Recover interrupted Horizon updates
 
 Enable compact storage throughout the application first. Add these options to your `horizon-id` queue connection.

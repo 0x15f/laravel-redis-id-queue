@@ -186,7 +186,7 @@ final class IdQueue extends RedisQueue
         $value = $decoded;
         $decoded = null;
         if ($this->horizon) {
-            $prepared = new JobPayload($value === null ? $json : '{}');
+            $prepared = new PendingPayload($value === null ? $json : '{}');
             if ($value !== null) {
                 $prepared->decoded = $value;
             }
@@ -203,18 +203,22 @@ final class IdQueue extends RedisQueue
         $body = $this->codec->encode($value);
         // queue:retry reuses a UUID. Reset its previous dashboard state
         // before making the retry visible to another worker.
+        $source = null;
         $publishFirst = $job !== null && ($this->config['dashboard_receipts'] ?? false);
         if ($this->horizon) {
+            $prepared = $prepared->materialize();
             $event = new JobPending('{}');
             $event->payload = new DashboardPayload($prepared, $this->getConnectionName(), $this->name($queue), $body, $job === null);
             if (! $publishFirst) {
+                $pending = $event->payload;
                 $this->event($queue, $event);
+                $source = $pending->pendingKey();
             }
         }
 
         $this->store($queue)->push(
             self::identifier(), $body, (int) ($value['attempts'] ?? 0),
-            $delay === null ? null : $this->availableAt($delay)
+            $delay === null ? null : $this->availableAt($delay), $source
         );
 
         if ($this->horizon) {

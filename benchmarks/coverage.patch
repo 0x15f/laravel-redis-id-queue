@@ -1,0 +1,54 @@
+--- horizon.php
++++ horizon.php
+@@ -69 +69,5 @@
+-$mode = 'horizon';
++$mode = getenv('BENCH_DRIVER');
++if (! in_array($mode, ['redis-id', 'horizon-id'], true)) {
++    throw new RuntimeException('Missing driver');
++}
++$history = $mode === 'horizon-id';
+@@ -110 +114 @@
+-        config(['id-queue.dashboard' => true]);
++        config(['id-queue.dashboard' => $history]);
+@@ -115 +119 @@
+-    'driver' => $stock ? 'redis' : 'horizon-id',
++    'driver' => $mode,
+@@ -139 +143 @@
+-if ($port !== 16385 || ! getenv('BENCH_REDIS_ID')
++if ($port !== 16389 || ! getenv('BENCH_REDIS_ID')
+@@ -141 +145 @@
+-    || $codec !== 'zstd' || $monitored) {
++    || ! in_array($codec, ['zstd', 'none', 'lz4'], true) || $monitored !== $history) {
+@@ -154 +158 @@
+-$expectedRepository = ($stock || $prior)
++$expectedRepository = ! $history
+@@ -177 +181,3 @@
+-    $data = Fixtures::make($kind, $size, $i);
++    $data = $kind === 'binary'
++        ? (new Random\Randomizer(new Random\Engine\Xoshiro256StarStar($i)))->getBytes($size)
++        : Fixtures::make($kind, $size, $i);
+@@ -193 +199 @@
+-$verify = function (int $count) use ($queue, $tags, $monitored, $redis, $key, &$ids) {
++$verify = function (int $count) use ($queue, $tags, $monitored, $redis, $key, &$ids, $history, $client) {
+@@ -202,0 +209,6 @@
++    if (! $history) {
++        if ($client->dbSize() !== 0 || count(array_unique($ids)) !== $count) {
++            throw new RuntimeException('Unexpected records on the plain Redis driver');
++        }
++        return;
++    }
+@@ -256 +268 @@
+-    if ($bytes !== app('redis')->connection('horizon')->hget($ids[$i], 'payload')) {
++    if ($history && $bytes !== app('redis')->connection('horizon')->hget($ids[$i], 'payload')) {
+@@ -281 +293,3 @@
+-$readDashboard();
++if ($history) {
++    $readDashboard();
++}
+@@ -291,2 +305,4 @@
+-$dashboard = measure($meter, $readDashboard);
+-$readDashboard(true);
++$dashboard = $history ? measure($meter, $readDashboard) : null;
++if ($history) {
++    $readDashboard(true);
++}

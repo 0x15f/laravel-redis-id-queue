@@ -3,6 +3,7 @@
 namespace IdQueue;
 
 use Carbon\CarbonImmutable;
+use IdQueue\Compatibility\Framework;
 use Illuminate\Contracts\Redis\Factory;
 use Illuminate\Support\Collection;
 use Laravel\Horizon\JobPayload;
@@ -78,7 +79,8 @@ final class DashboardRepository extends RedisJobRepository
             }
         }
 
-        Script::run($this->connection(), <<<'LUA'
+        $redis = $this->connection();
+        $stored = Script::run($redis, <<<'LUA'
 local status = redis.call('hexists', KEYS[1], 'status')
 if status == 1 and #KEYS > 3 then
     for i = 4, #KEYS do redis.call('zrem', KEYS[i], ARGV[1]) end
@@ -96,6 +98,13 @@ LUA, count($keys), ...array_merge($keys, [$payload->id(), $this->timestamp(),
             $connection, $queue, $payload->displayName(), $this->frame($connection, $payload),
             $payload->decoded['attempts'] ?? 0, $this->expires($this->pendingJobExpires),
             config("queue.connections.$connection.dashboard_receipts") ? '1' : '0', $payload->decoded['pushedAt'] ?? '']));
+        // Only standalone queues using Horizon's named Redis connection can
+        // copy the pending frame. Bound the work performed inside Redis Lua.
+        if ($stored && $payload instanceof DashboardPayload && config('id-queue.reuse_pending') === true
+            && config("queue.connections.$connection.connection", 'default') === config('horizon.use', 'default')
+            && ($size = strlen($payload->frame() ?? '')) >= 512 && $size <= 1048576) {
+            $payload->storedOn($redis);
+        }
     }
 
     /**
@@ -360,11 +369,19 @@ LUA, 2, $payload->retryOf(), $payload->id(), $payload->id(), $failed ? 'failed' 
             return new Collection;
         }
 
-        $rows = ClusterRecovery::run($this->connection(), fn () => $this->pipeline(function ($pipe) use ($ids) {
-            foreach ($ids as $id) {
-                $pipe->hmget($id, $this->keys);
+        $rows = ClusterRecovery::run($this->connection(), function () use ($ids) {
+            // The job detail endpoint only needs one HMGET. Keep the
+            // cluster-specific pipeline and its failover handling intact.
+            if (count($ids) === 1 && ! Framework::isCluster($this->connection())) {
+                return [$this->connection()->hmget(reset($ids), $this->keys)];
             }
-        }), true);
+
+            return $this->pipeline(function ($pipe) use ($ids) {
+                foreach ($ids as $id) {
+                    $pipe->hmget($id, $this->keys);
+                }
+            });
+        }, true);
 
         // PhpRedis keys its pipeline replies by field, Predis by position.
         // Keep Horizon's order and skip expired records without materializing
@@ -376,7 +393,8 @@ LUA, 2, $payload->retryOf(), $payload->id(), $payload->id(), $failed ? 'failed' 
             if (! is_array($row) || ($row['id'] ?? $row[0] ?? false) === false) {
                 continue;
             }
-            $job = (object) array_combine($this->keys, $row);
+            $job = (object) (isset($row['id']) ? $row : array_combine($this->keys, $row));
+            unset($row);
             $job->index = $indexFrom++;
             $jobs[] = $this->expand($job);
         }
@@ -395,6 +413,9 @@ LUA, 2, $payload->retryOf(), $payload->id(), $payload->id(), $failed ? 'failed' 
     {
         if (is_string($job->payload) && str_starts_with($job->payload, 'IQ')) {
             $value = $this->reader->decode($job->payload);
+            // The API returns JSON. Release the binary frame before
+            // allocating its potentially much larger JSON representation.
+            $job->payload = null;
             if (is_numeric($job->iq_attempts)) {
                 $value['attempts'] = (int) $job->iq_attempts;
             }

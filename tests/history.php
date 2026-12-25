@@ -168,6 +168,12 @@ verify($jobs->findFailed($parent) === null, 'Stale failure appeared as retryable
 // independent indexes and do not expose the internal attempt counter.
 verify($jobs->getJobs([])->isEmpty(), 'Empty dashboard page returned records');
 $absent = (string) Str::uuid();
+verify($jobs->getJobs([$absent], 8)->isEmpty(), 'Missing single record returned a job');
+$single = $jobs->getJobs([7 => $parent], 8)->sole();
+verify($single->index === 8 && $single->id === $parent && $single->status === 'completed',
+    'Single record lost fields or offset');
+verify(! property_exists($single, 'iq_attempts') && json_decode($single->payload, true)['attempts'] === 1,
+    'Single record exposed the internal format');
 $page = $jobs->getJobs([$absent, $parent, $absent, $parent], 15);
 verify($page->pluck('index')->all() === [15, 16], 'Duplicate history lost its page position');
 foreach ($page as $item) {

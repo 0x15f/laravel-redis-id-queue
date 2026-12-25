@@ -47,9 +47,16 @@ LUA, 4, $this->base.':leases', $this->base.':reserved', $this->base.':delayed',
             $this->base.':attempts', $id, $token, $availableAt);
     }
 
-    public function push(string $id, string $body, int $attempts, ?int $availableAt): void
-    {
-        $added = $this->run(<<<'LUA'
+    private const PUSH = <<<'LUA'
+local body = ARGV[2]
+if KEYS[6] then
+    -- A listener may have removed or replaced the pending record. The
+    -- response -1 is reserved for a miss BEFORE any mutation in this script.
+    body = redis.pcall('hget', KEYS[6], 'payload')
+    if type(body) ~= 'string' or #body ~= tonumber(ARGV[6]) or redis.sha1hex(body) ~= ARGV[2] then
+        return -1
+    end
+end
 -- Check index types before writing the body. A rejected push can be retried.
 if ARGV[4] == '' then
     redis.call('llen', KEYS[3])
@@ -58,8 +65,8 @@ else
     redis.call('zcard', KEYS[3])
 end
 if redis.call('hexists', KEYS[2], ARGV[1]) == 1 or redis.call('hexists', KEYS[5], ARGV[1]) == 1 then return 0 end
-if redis.call('hsetnx', KEYS[1], ARGV[1], ARGV[2]) == 0 then return 0 end
-if ARGV[5] == '1' then redis.call('hset', KEYS[5], ARGV[1], ARGV[2]) end
+if redis.call('hsetnx', KEYS[1], ARGV[1], body) == 0 then return 0 end
+if ARGV[5] == '1' then redis.call('hset', KEYS[5], ARGV[1], body) end
 redis.call('hset', KEYS[2], ARGV[1], ARGV[3])
 if ARGV[4] == '' then
     redis.call('rpush', KEYS[3], ARGV[1])
@@ -68,9 +75,23 @@ else
     redis.call('zadd', KEYS[3], ARGV[4], ARGV[1])
 end
 return 1
-LUA, 5, $this->base.':bodies', $this->base.':attempts',
+LUA;
+
+    public function push(string $id, string $body, int $attempts, ?int $availableAt, ?string $source = null): void
+    {
+        $keys = [$this->base.':bodies', $this->base.':attempts',
             $availableAt === null ? $this->base : $this->base.':delayed', $this->base.':notify',
-            $this->base.':mirror', $id, $body, $attempts, (string) $availableAt, (int) $this->mirrorBodies);
+            $this->base.':mirror'];
+        $added = -1;
+        if ($source !== null) {
+            $added = PendingFrame::push($this->redis, self::PUSH, $keys, $source, [
+                $id, sha1($body), $attempts, (string) $availableAt, (int) $this->mirrorBodies, strlen($body),
+            ]);
+        }
+        if ($added === -1) {
+            array_push($keys, $id, $body, $attempts, (string) $availableAt, (int) $this->mirrorBodies);
+            $added = $this->run(self::PUSH, 5, ...$keys);
+        }
 
         if (! $added) {
             throw new RuntimeException('Unable to insert job with a unique queue ID.');

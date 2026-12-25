@@ -84,6 +84,9 @@ def run(args):
     for key in list(env):
         if key in ('REDIS_URL', 'REDIS_USERNAME', 'REDIS_PASSWORD', 'REDISCLI_AUTH') or key.startswith('ID_QUEUE_'):
             del env[key]
+    # Apply after sanitizing inherited queue settings. v0.3.0 ignores the flag.
+    if args.reuse_pending:
+        env['ID_QUEUE_REUSE_PENDING'] = 'true'
     with TemporaryDirectory() as tmp, args.output.open('x') as out, disposable_redis(args.cpu) as run_id:
         env['BENCH_REDIS_ID'] = run_id
         copies = {label: snapshot(source, Path(tmp) / label)
@@ -105,7 +108,8 @@ def run(args):
                             raise RuntimeError('Unexpected benchmark mode')
                         if row['compressed'] != (0 if size == 256 else args.jobs):
                             raise RuntimeError(f'Unexpected number of compressed frames: {row["compressed"]}')
-                        row.update(variant=variant, source_sha256=digest, cpu=args.cpu)
+                        row.update(variant=variant, source_sha256=digest, cpu=args.cpu,
+                                   reuse_pending=args.reuse_pending)
                         print(json.dumps(row, separators=(',', ':')), file=out, flush=True)
                         print(repeat, kind, size, encrypted, variant, flush=True)
 
@@ -115,8 +119,16 @@ def summarize(args):
     digests = defaultdict(set)
     jobs = set()
     clients = set()
+    modes = set()
     with args.input.open() as f:
         for row in map(json.loads, f):
+            # Older runs predate the opt-in mode and always used the default.
+            requested = row.get('reuse_pending', False)
+            if not isinstance(requested, bool):
+                raise ValueError('Invalid reuse_pending setting')
+            modes.add(requested)
+            if len(modes) != 1:
+                raise ValueError('Mixed reuse_pending modes. Summarize default and opt-in samples separately.')
             key = (row['kind'], row['size'], row['encrypted'], row['variant'])
             if row['repeat'] in groups[key] or row['monitored'] or row['codec'] != 'zstd':
                 raise ValueError('Unexpected settings or duplicate sample')
@@ -136,7 +148,8 @@ def summarize(args):
         base = groups[(*key[:3], VARIANTS[0])]
         samples = groups[key]
         row = dict(zip(('kind', 'bytes', 'encrypted', 'variant'), key))
-        row.update(transport=next(iter(clients)), reps=reps, jobs=reps * next(iter(jobs)))
+        row.update(transport=next(iter(clients)), reuse_pending=next(iter(modes)),
+                   reps=reps, jobs=reps * next(iter(jobs)))
         for metric in samples[1]:
             values = [value[metric] for value in samples.values()]
             ref = median(value[metric] for value in base.values())
@@ -161,6 +174,8 @@ if __name__ == '__main__':
     start.add_argument('baseline', type=Path)
     start.add_argument('output', type=Path)
     start.add_argument('--cpu', type=int, help='Pin both PHP and Redis to this Linux logical CPU')
+    start.add_argument('--reuse-pending', action='store_true',
+                       help='Request server-side reuse of the pending Horizon frame. v0.3.0 ignores this setting.')
     start.add_argument('--client', choices=['phpredis', 'predis'], default='phpredis')
     start.add_argument('--jobs', type=int, default=150)
     start.add_argument('--reps', type=int, default=4)

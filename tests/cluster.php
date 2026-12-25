@@ -86,6 +86,7 @@ config([
     ],
     'horizon.use' => 'jobs',
     'id-queue.dashboard' => true,
+    'id-queue.reuse_pending' => true,
 ]);
 Horizon::use('jobs');
 $app->forgetInstance('redis');
@@ -93,6 +94,7 @@ $app->register(ServiceProvider::class);
 $redis = app('redis')->connection('jobs');
 $dashboard = app('redis')->connection('horizon');
 check($redis->isCluster() && $dashboard->isCluster(), 'Standalone fallback detected');
+check(\IdQueue\PendingFrame::key($dashboard, 'probe') === null, 'Cannot copy from a clustered dashboard');
 $jobs = app(JobRepository::class);
 check($jobs instanceof DashboardRepository, 'Missing compact repository');
 $dashboardPrefix = config('horizon.prefix');

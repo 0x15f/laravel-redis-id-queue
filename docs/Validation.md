@@ -10,7 +10,16 @@ The standalone suites passed on Laravel 12.78, 13.48 and 13.49 with Horizon 5.52
 
 A separate mixed-version test ran one v0.3.0 and one candidate PHP process per Redis client. Each version enqueued an encrypted job. The other version reserved and released it, then the original worker drained the second attempt. Both could read the completed history. This covers the old 32-character queue members and the new 22-character members in both directions.
 
-The [concurrent delivery test](Soak.md) ran again with 10,000 jobs per client, including 5,000 encrypted jobs, 2,000 releases and one worker killed after reservation per client. No missing effects, duplicate effects, pending receipts, live timers or leftover queue keys were observed. All 20,000 dashboard records passed verification. See the [PhpRedis results](../results/perf-soak-phpredis.json) and [Predis results](../results/perf-soak-predis.json). To repeat this shorter run, use 10000 as the job count in the linked test instructions. The run checks correctness during worker recovery. Its durations include forced exits and ledger writes and are unsuitable for direct comparisons with the paired benchmarks.
+Mixed deployments also passed with pending payload reuse enabled on the candidate. Tests covered replacement with equal-length bytes, missing records, wrong Redis types, separate connection names, custom prefixes, bodies over 1 MiB and memory pressure. The cluster suite checks that this setting keeps the ordinary cluster insertion path. The [additional workloads](Coverage.md) cover plain queues, monitored tags and encrypted data that did not compress.
+
+The [concurrent delivery test](Soak.md) ran four times for 10,000 jobs each. Each run included 5,000 encrypted jobs, 2,000 releases, 588 delayed jobs and one worker killed after reservation. We verified every dashboard record and observed no missing or duplicate recorded effects, outstanding receipts, live timers or leftover queue keys. The forced exit occurred before the handler ran. Handlers still need to tolerate redelivery after a side effect.
+
+| Mirrored bodies | PhpRedis | Predis |
+| --- | --- | --- |
+| Receipts on, reuse off | [Results](../results/perf-soak-phpredis.json) | [Results](../results/perf-soak-predis.json) |
+| Receipts off, reuse on | [Results](../results/reuse-soak-phpredis.json) | [Results](../results/reuse-soak-predis.json) |
+
+Use 10000 as the job count to repeat these runs. The durations include forced exits and ledger writes. Use the paired benchmarks to compare performance.
 
 ## Migration and retries for 0.3
 

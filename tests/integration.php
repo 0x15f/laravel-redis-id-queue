@@ -386,4 +386,48 @@ foreach (['redis-id-zstd', 'horizon-id-zstd'] as $name) {
     drained($queue, $redis, $key);
 }
 
+// Horizon events still expose the ordinary prepared JSON after compression.
+final class TaggedProbe extends CompressionProbe
+{
+    public static int $tagCalls = 0;
+
+    public function tags(): array
+    {
+        self::$tagCalls++;
+
+        return ['équipe:42'];
+    }
+}
+
+$prepared = [];
+$app['events']->listen([
+    \Laravel\Horizon\Events\JobPending::class,
+    \Laravel\Horizon\Events\JobPushed::class,
+], function ($event) use (&$prepared) {
+    $body = $event->payload;
+    check(json_encode($body->decoded) === $body->value, 'Prepared Horizon JSON missing or changed');
+    check($body->tags() === ['hook:1', 'équipe:42'], 'Prepared tags were lost or reordered');
+    if ($event instanceof \Laravel\Horizon\Events\JobPushed) {
+        check($body::class === \Laravel\Horizon\JobPayload::class, 'Internal payload escaped the producer');
+        $copy = clone $body;
+        $copy->set(['custom' => true]);
+        check(payload($copy->value)['custom'] === true, 'Listeners cannot modify their Horizon payload');
+    }
+    $prepared[] = $body;
+});
+
+$queue = $manager->connection('horizon-id-zstd');
+$hook = ['tags' => ['hook:1']];
+config(['horizon.silenced_tags' => ['équipe:42']]);
+$queue->push(new TaggedProbe(str_repeat("catalog/\0", 2048)));
+check(TaggedProbe::$tagCalls === 1 && count($prepared) === 2, 'Tag extraction or event dispatch repeated');
+check($prepared[0]->isSilenced() && $prepared[0]->value === $prepared[1]->value, 'Wrong silencing or event mismatch');
+$raw = $queue->pop();
+$raw->delete();
+$queue->pushRaw($raw->getRawBody());
+check(TaggedProbe::$tagCalls === 1 && count($prepared) === 4, 'Raw retry repeated tag extraction');
+check(! $prepared[2]->isSilenced() && $prepared[2]->value === $prepared[3]->value, 'Raw retry event mismatch');
+$queue->pop()->delete();
+drained($queue, $redis, $queue->getQueue(null));
+
 echo "PASS $checks checks\n";

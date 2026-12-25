@@ -10,12 +10,12 @@ Each cell compares **v0.3.0 → new polling**. Idle measures one empty poll. Rea
 
 | Client | Case | Bytes/op | PHP CPU µs/op | Redis CPU µs/op | Ops/s | Traffic change |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| PhpRedis | idle | 821.3 → 496.3 | 20.5 → 8.9 | 29.6 → 17.5 | 19,909.6 → 37,754.4 | -39.6% |
-| PhpRedis | ready | 2,039.3 → 1,714.3 | 42.1 → 26.4 | 87.7 → 73.3 | 7,703.9 → 10,112.8 | -15.9% |
-| PhpRedis | due | 2,321.3 → 2,424.3 | 42.8 → 37.6 | 95.9 → 101.1 | 7,209.2 → 7,222.6 | +4.4% |
-| Predis | idle | 3,329.3 → 496.3 | 26.3 → 13.2 | 36.1 → 17.6 | 15,330.5 → 32,523.8 | -85.1% |
-| Predis | ready | 5,873.3 → 1,714.3 | 58.8 → 43.4 | 100.8 → 79.2 | 6,269.0 → 8,134.6 | -70.8% |
-| Predis | due | 6,155.3 → 2,424.3 | 61.5 → 67.8 | 109.7 → 107.0 | 5,878.8 → 5,739.4 | -60.6% |
+| PhpRedis | idle | 821.3 → 496.3 | 18.3 → 7.9 | 25.5 → 15.9 | 22,849.7 → 42,018.5 | -39.6% |
+| PhpRedis | ready | 2,039.3 → 1,714.3 | 35.3 → 24.7 | 70.4 → 66.3 | 9,558.4 → 10,995.3 | -15.9% |
+| PhpRedis | due | 2,321.3 → 2,424.3 | 41.7 → 30.9 | 90.7 → 83.4 | 7,553.8 → 8,805.4 | +4.4% |
+| Predis | idle | 3,329.3 → 496.3 | 23.9 → 11.2 | 32.7 → 14.3 | 17,662.4 → 39,516.9 | -85.1% |
+| Predis | ready | 5,873.3 → 1,714.3 | 49.0 → 33.9 | 80.1 → 55.7 | 7,771.6 → 11,232.7 | -70.8% |
+| Predis | due | 6,155.3 → 2,424.3 | 54.6 → 55.9 | 92.7 → 86.7 | 6,790.0 → 7,101.1 | -60.6% |
 
 Values are medians across four batches, each with 50 warmups and 500 measured operations. Versions alternate in ABBA order. PHP and Redis shared logical CPU 2 to reduce scheduling variance. Production network latency and parallelism can change timing substantially. Runtime was PHP 8.4.29 with Redis 8.12.2 on loopback. Traffic uses the change in Redis `INFO` input and output counters including the monitoring sample, excluding replication, TCP and TLS. CPU uses `getrusage()` in PHP and user plus system CPU counters from Redis. Each batch checks delivered IDs, bodies, attempts, successful acknowledgements and final queue depth. See the [raw results](../results/poll.jsonl).
 

@@ -1,0 +1,3 @@
+transport,case,variant,jobs_s,min_jobs_s,max_jobs_s,php_cpu_us,redis_cpu_us,full_cpu_us,traffic_B,php_extra_B,redis_queued_B,redis_retained_B
+predis,small,candidate,3932.699,3180.223,4883.365,164.639,89.186,254.727,3021.56,57664.0,1138.408,-59.792
+predis,small,v0.3.0,3420.087,2665.775,3992.273,180.335,110.522,292.854,7251.56,58336.0,1185.8,-64.632

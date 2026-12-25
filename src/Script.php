@@ -23,10 +23,9 @@ final class Script
         return self::execute($connection, $script, $keys, $args);
     }
 
-    private static function execute(Connection $connection, string $script, int $keys, array $args): mixed
+    /** @internal */
+    public static function digest(string $script): string
     {
-        $client = $connection->client();
-
         // Only cache small, fixed scripts. Bound retention in long-lived workers.
         static $digests = [];
         if (! isset($digests[$script])) {
@@ -37,6 +36,15 @@ final class Script
         } else {
             $digest = $digests[$script];
         }
+
+        return $digest;
+    }
+
+    private static function execute(Connection $connection, string $script, int $keys, array $args): mixed
+    {
+        $client = $connection->client();
+
+        $digest = self::digest($script);
 
         if (! $client instanceof \Redis && ! $client instanceof \RedisCluster) {
             // Skip Laravel's command_retries. Predis can report a cold script

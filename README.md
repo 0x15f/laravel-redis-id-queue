@@ -91,6 +91,7 @@ Publish the optional config file with `php artisan vendor:publish --tag=id-queue
 | `ID_QUEUE_COMPRESS_ENCRYPTED` | `false` | Compress existing encrypted commands inside Laravel encryption |
 | `ID_QUEUE_DASHBOARD` | `auto` | Follow the rollout or explicitly select `read`, `true` or `false` |
 | `ID_QUEUE_MIRROR_BODIES` | `false` | [Keep a second body hash](docs/Storage.md) for automatic repair |
+| `ID_QUEUE_REUSE_PENDING` | `false` | [Copy the pending payload inside standalone Redis](OPERATIONS.md#reuse-a-pending-horizon-payload) to reduce dispatch traffic. Requires a shared connection and extra Redis CPU |
 | `ID_QUEUE_DASHBOARD_RECEIPTS` | `false` | [Recover interrupted Horizon updates](OPERATIONS.md#recover-interrupted-horizon-updates). Requires a scheduled repair task |
 
 For individual connections, the [manual drivers](docs/Migration.md#manual-configuration) still work without global activation. The serialized queue envelope must fit in 32 MiB before compression.

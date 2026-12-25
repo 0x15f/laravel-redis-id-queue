@@ -1,6 +1,6 @@
 # Concurrent delivery and worker recovery
 
-Two producers and four consumers processed **40,000 jobs per Redis client** with compact Horizon storage, Zstd level 3, mirrored bodies and completion receipts enabled. Each run included 20,000 jobs implementing Laravel’s `ShouldBeEncrypted`, 8,000 releases, 2,352 delayed dispatches and one worker killed immediately after reservation. The encrypted job class only adds Laravel’s marker interface. The same handler checks every byte of the original synthetic product data.
+On v0.3.0, two producers and four consumers processed **40,000 jobs per Redis client** with compact Horizon storage, Zstd level 3, mirrored bodies and completion receipts enabled. Each run included 20,000 jobs implementing Laravel’s `ShouldBeEncrypted`, 8,000 releases, 2,352 delayed dispatches and one worker killed immediately after reservation. The encrypted job class only adds Laravel’s marker interface. The same handler checks every byte of the original synthetic product data.
 
 Both runs finished with **zero missing or duplicate recorded effects**. Every job UUID matched its producer record. All 80,000 Horizon records had the expected status, attempt count, compression format and UUID. No live queue keys, quarantine entries, outstanding receipts or active worker timers remained. The expired reservation was recovered after the four-second test lease. The crash happened before the handler ran. A crash after committing an external effect can still repeat that effect on redelivery.
 
@@ -12,6 +12,8 @@ Both runs finished with **zero missing or duplicate recorded effects**. Every jo
 The workers used 2.5–5.1 MiB more resident memory at exit than after 200 attempts. Most of the increase occurred before 5,000 attempts. These short runs cannot establish long-term memory stability. The JSON files include per-process samples. Redis memory includes the delivery ledgers and retained dashboard history. Average stored dashboard payloads were 1,161 bytes for encrypted jobs and 489 bytes for ordinary jobs.
 
 Each client ran once on shared hardware with standalone loopback Redis. Timing includes the crash, dispatch, application-level audit writes, retries, delivery and worker shutdown. It excludes setup and the final full history audit. CPU sums user and system time for the two producers and four consumers. Results are workload checks. Do not infer a production throughput limit or a client speed ratio from them.
+
+For the [post-v0.3.0 runs](Validation.md#performance-changes-after-v030), use 10,000 jobs per client. First run with `SOAK_REUSE_PENDING` unset, then repeat with `export SOAK_REUSE_PENDING=1`. The second run keeps mirrored bodies, disables dashboard receipts and checks that the pending record is available for reuse for every test frame of at least 512 bytes. Use separate output files.
 
 ## Reproduce
 

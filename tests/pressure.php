@@ -85,6 +85,17 @@ function rejectUnderPressure(Redis $admin, callable $action): void
 $base = 'idq:{pressure}';
 $store = new Store($redis, $base, true);
 $body = (new IdQueue\Codec)->encode(['catalog' => str_repeat("shirt\0", 12000)]);
+// Saturation must not trigger a second insertion with the inline body.
+$source = \IdQueue\PendingFrame::key($dashboard, 'copy-source');
+check(is_string($source), 'Expected a reusable Horizon key');
+$dashboard->hset('copy-source', 'payload', $body);
+rejectUnderPressure($admin, fn () => $store->push('copy', $body, 0, null, $source));
+check($store->counts() === [0, 0, 0] && ! $redis->hexists("$base:bodies", 'copy'), 'Rejected copy left a job');
+$store->push('copy', $body, 0, null, $source);
+$dashboard->del('copy-source');
+check($store->reserve('recovered', 90) === ['copy', $body, 0], 'Copy depended on dashboard lifetime');
+check($store->ack('copy', 'recovered'), 'Copied job not acknowledged');
+
 $store->push('a', $body, 0, null);
 
 rejectUnderPressure($admin, fn () => $store->reserve('failed', 90));
