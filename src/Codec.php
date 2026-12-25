@@ -2,6 +2,7 @@
 
 namespace IdQueue;
 
+use Illuminate\Contracts\Encryption\Encrypter;
 use InvalidArgumentException;
 use LengthException;
 use Redis;
@@ -13,6 +14,7 @@ final class Codec
 {
     // Magic + version, codec byte, big-endian raw size and CRC32 of raw bytes.
     private const MAGIC = "IQ\x01";
+    private const ENCRYPTED = "IQ\x02";
     private const HEADER = 12;
     private const CODECS = ['none', 'zstd', 'lz4'];
     private const LIMIT = 32 * 1024 * 1024;
@@ -23,10 +25,27 @@ final class Codec
     public function __construct(
         private readonly string $codec = 'zstd',
         private readonly int $threshold = 1024,
+        private readonly bool $compressEncrypted = false,
+        private readonly array $excludeEncrypted = [],
     ) {
         if (! in_array($codec, self::CODECS, true) || $threshold < 0) {
             throw new InvalidArgumentException('Invalid queue codec or threshold.');
         }
+    }
+
+    public static function forConnection(array $config): self
+    {
+        $encrypted = $config['compress_encrypted'] ?? false;
+        if (! is_bool($encrypted)) {
+            throw new InvalidArgumentException('compress_encrypted must be a boolean.');
+        }
+
+        $exclude = $config['exclude_encrypted'] ?? [];
+        if (! is_array($exclude) || ! array_is_list($exclude) || count(array_filter($exclude, 'is_string')) !== count($exclude)) {
+            throw new InvalidArgumentException('exclude_encrypted must be a list of job classes.');
+        }
+
+        return new self($config['codec'] ?? 'zstd', $config['threshold'] ?? 1024, $encrypted, $exclude);
     }
 
     /**
@@ -59,7 +78,7 @@ final class Codec
         }
     }
 
-    public function encode(array $payload): string
+    public function encode(#[\SensitiveParameter] array $payload): string
     {
         self::validate($payload);
         $raw = serialize($payload);
@@ -73,6 +92,13 @@ final class Codec
         $id = 0;
         $encrypted = ($payload['job'] ?? null) === 'Illuminate\Queue\CallQueuedHandler@call'
             && ! str_starts_with($payload['data']['command'] ?? '', 'O:');
+
+        if ($encrypted && $this->compressEncrypted && $this->codec !== 'none'
+            && ! in_array($payload['data']['commandName'] ?? null, $this->excludeEncrypted, true)
+            && ! in_array($payload['displayName'] ?? null, $this->excludeEncrypted, true)
+            && is_string($payload['data']['command'] ?? null) && strlen($payload['data']['command']) >= $this->threshold) {
+            return $this->encodeEncrypted($payload, $raw);
+        }
 
         if ($size >= $this->threshold && ! $encrypted && $this->codec !== 'none') {
             $packed = $this->codec === 'zstd'
@@ -88,16 +114,66 @@ final class Codec
         return self::MAGIC.chr($id).pack('NN', $size, crc32($raw)).$body;
     }
 
+    /**
+     * Leave command deserialization to Laravel. Its encrypter authenticates the
+     * command before we handle any bytes. The false arguments bypass PHP
+     * serialization at both boundaries, preserving Laravel's exact input.
+     */
+    private function encodeEncrypted(array $payload, string $raw): string
+    {
+        $cipher = app(Encrypter::class);
+        $plain = $cipher->decrypt($payload['data']['command'], false);
+        $packed = $this->encode(['bytes' => $plain]);
+        if (self::compression($packed) !== 'none') {
+            $payload['data']['command'] = $cipher->encrypt($packed, false);
+            $body = serialize($payload);
+            if ((self::HEADER + strlen($body)) * 100 <= strlen($raw) * 95) {
+                // Use expanded size for delayed-job migration memory accounting.
+                return self::ENCRYPTED.$packed[3].pack('NN', strlen($raw), crc32($body)).$body;
+            }
+        }
+
+        return self::MAGIC."\x00".pack('NN', strlen($raw), crc32($raw)).$raw;
+    }
+
+    private function restoreEncrypted(array $payload, string $codec): array
+    {
+        if (($payload['job'] ?? null) !== 'Illuminate\Queue\CallQueuedHandler@call'
+            || ! is_string($payload['data']['command'] ?? null) || $codec === 'none') {
+            throw new UnexpectedValueException('Invalid encrypted command envelope.');
+        }
+
+        $cipher = app(Encrypter::class);
+        $packed = $cipher->decrypt($payload['data']['command'], false);
+        if (! str_starts_with($packed, self::MAGIC) || self::compression($packed) !== $codec) {
+            throw new UnexpectedValueException('Invalid encrypted command frame.');
+        }
+
+        $data = $this->decode($packed);
+        if (! is_string($data['bytes'] ?? null)) {
+            throw new UnexpectedValueException('Invalid encrypted command body.');
+        }
+
+        $payload['data']['command'] = $cipher->encrypt($data['bytes'], false);
+
+        return $payload;
+    }
+
     public static function compression(string $body): string
     {
-        if (strlen($body) <= self::HEADER || ! str_starts_with($body, self::MAGIC)) {
+        if (strlen($body) <= self::HEADER ||
+            (! str_starts_with($body, self::MAGIC) && ! str_starts_with($body, self::ENCRYPTED))) {
             throw new UnexpectedValueException('Invalid queue frame or version.');
+        }
+
+        if (str_starts_with($body, self::ENCRYPTED) && $body[3] === "\x00") {
+            throw new UnexpectedValueException('An encrypted frame requires a compression codec.');
         }
 
         return self::CODECS[ord($body[3])] ?? throw new UnexpectedValueException('Unknown queue codec.');
     }
 
-    public function decode(string $bytes): array
+    public function decode(#[\SensitiveParameter] string $bytes): array
     {
         $codec = self::compression($bytes);
         ['size' => $size, 'crc' => $crc] = unpack('Nsize/Ncrc', $bytes, 4);
@@ -107,13 +183,14 @@ final class Codec
         }
 
         $body = substr($bytes, self::HEADER);
-        $raw = match ($codec) {
+        $sealed = str_starts_with($bytes, self::ENCRYPTED);
+        $raw = $sealed ? $body : match ($codec) {
             'zstd' => $this->zstdDecompress($body, $size),
             'lz4' => $this->lz4Decompress($body, $size),
             'none' => $body,
         };
 
-        if (strlen($raw) !== $size || crc32($raw) !== $crc) {
+        if ((! $sealed && strlen($raw) !== $size) || crc32($raw) !== $crc) {
             throw new UnexpectedValueException('Queue frame failed integrity check.');
         }
 
@@ -126,7 +203,7 @@ final class Codec
 
         self::validate($payload);
 
-        return $payload;
+        return $sealed ? $this->restoreEncrypted($payload, $codec) : $payload;
     }
 
     private static function validate(array $data, int $depth = 1): void
@@ -196,7 +273,7 @@ final class Codec
         }
     }
 
-    private function lz4Compress(string $raw): string
+    private function lz4Compress(#[\SensitiveParameter] string $raw): string
     {
         if (! function_exists('lz4_compress_raw')) {
             throw new RuntimeException('LZ4 requires the PHP LZ4 extension with raw block support.');

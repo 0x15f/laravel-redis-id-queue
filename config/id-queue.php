@@ -1,6 +1,16 @@
 <?php
 
 return [
-    // false for stock Horizon, 'read' for dual readers, true for binary writes on horizon-id.
-    'dashboard' => env('ID_QUEUE_DASHBOARD', false),
+    // off leaves existing connections alone. legacy and id read both formats.
+    'mode' => env('ID_QUEUE_MODE', 'off'),
+    'connections' => env('ID_QUEUE_CONNECTIONS', '*'),
+    'codec' => env('ID_QUEUE_CODEC', 'zstd'),
+    'threshold' => env('ID_QUEUE_THRESHOLD', 1024),
+    'compress_encrypted' => env('ID_QUEUE_COMPRESS_ENCRYPTED', false),
+    'exclude_encrypted' => [],
+    'mirror_bodies' => env('ID_QUEUE_MIRROR_BODIES', false),
+    'dashboard_receipts' => env('ID_QUEUE_DASHBOARD_RECEIPTS', false),
+
+    // Auto selects dual readers before compact writes. Manual drivers default to stock Horizon.
+    'dashboard' => env('ID_QUEUE_DASHBOARD', 'auto'),
 ];

@@ -2,6 +2,7 @@
 
 namespace IdQueue;
 
+use IdQueue\Compatibility\Framework;
 use Illuminate\Redis\Connections\Connection;
 use RuntimeException;
 
@@ -13,7 +14,7 @@ final class Script
      */
     public static function run(Connection $connection, string $script, int $keys, mixed ...$args): mixed
     {
-        if ($connection->isCluster()) {
+        if (Framework::isCluster($connection)) {
             return ClusterRecovery::run($connection, fn () => self::execute($connection, $script, $keys, ...$args));
         }
 

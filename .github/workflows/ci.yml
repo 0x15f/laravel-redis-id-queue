@@ -12,6 +12,17 @@ permissions:
 
 jobs:
   test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - framework: 'locked'
+            php: '8.4'
+          - framework: '12'
+            php: '8.3'
+          - framework: '13'
+            php: '8.4'
+    name: Laravel ${{ matrix.framework }} / PHP ${{ matrix.php }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -20,7 +31,7 @@ jobs:
           persist-credentials: false
       - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
         with:
-          php-version: '8.4'
+          php-version: ${{ matrix.php }}
           extensions: redis, lz4, pdo_sqlite, pcntl, posix, mbstring, dom, xml
           tools: composer:v2
           coverage: none
@@ -32,7 +43,11 @@ jobs:
           ref: 8ea23ed9a48a0c08962314761dbd91cdd57fee7e
           path: .horizon
           persist-credentials: false
+      - name: Resolve current framework and Testbench dependencies
+        if: matrix.framework != 'locked'
+        run: bash compatibility/setup.sh .horizon "${{ matrix.framework }}"
       - name: Install locked Horizon and Testbench dependencies
+        if: matrix.framework == 'locked'
         run: |
           cp benchmarks/composer.lock .horizon/composer.lock
           composer install --working-dir=.horizon --no-interaction --prefer-dist --no-progress
@@ -52,6 +67,7 @@ jobs:
           BENCH_DISPOSABLE_REDIS_PORT: '16384'
         run: bash scripts/test.sh .horizon
       - name: Check native Redis Cluster and JSON migration
+        if: matrix.framework != '12'
         env:
           REDIS_PORT: '16382'
         run: |
@@ -59,6 +75,11 @@ jobs:
           for client in phpredis predis; do
             REDIS_CLIENT="$client" php tests/cluster.php .horizon
             REDIS_CLIENT="$client" php tests/migration.php .horizon --cluster
+            REDIS_CLIENT="$client" php tests/history.php .horizon --cluster
           done
+      - name: Check Redis saturation and interrupted dashboard updates
+        if: matrix.framework == 'locked'
+        run: timeout 90 sh scripts/pressure.sh .horizon
       - name: Promote replicas and reconnect workers
+        if: matrix.framework == 'locked'
         run: timeout 180 sh scripts/failover.sh .horizon

@@ -37,7 +37,7 @@ trait ReadsLegacyQueues
             throw new LogicException('Enable migration before accessing legacy queues.');
         }
         if ($this->legacyQueue === null) {
-            $class = $this->horizon ? \Laravel\Horizon\RedisQueue::class : RedisQueue::class;
+            $class = $this->horizon ? \IdQueue\Compatibility\LegacyHorizonQueue::class : RedisQueue::class;
             $queue = new $class($this->redis, $this->default, $this->connection, $this->retryAfter,
                 null, $this->dispatchAfterCommit, $this->migrationBatchSize);
             $queue->setConnectionName($this->getConnectionName());
@@ -64,7 +64,7 @@ trait ReadsLegacyQueues
     public function migrationCounts($queue = null): array
     {
         $legacy = $this->legacy();
-        $legacyStore = new Store($this->getConnection(), $legacy->getQueueRedisKey($queue));
+        $legacyStore = new Store($this->getConnection(), $this->legacyRedisKey($legacy, $queue));
         $legacyCounts = $legacyStore->counts();
         [$ready, $delayed, $reserved] = $this->store($queue)->counts();
 

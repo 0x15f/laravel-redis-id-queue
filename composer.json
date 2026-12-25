@@ -1,18 +1,18 @@
 {
     "name": "0x15f/laravel-redis-id-queue",
-    "description": "Binary Redis queues for Laravel with token-checked leases, Zstd or LZ4 and optional compact Horizon dashboard storage.",
+    "description": "Redis queue compression for Laravel and Horizon with native encrypted jobs, rolling JSON migration and Redis Cluster support.",
     "type": "library",
     "license": "MIT",
     "require": {
         "php": "^8.3",
-        "illuminate/queue": "^13.48",
-        "illuminate/redis": "^13.48",
-        "illuminate/support": "^13.48"
+        "illuminate/queue": "^12.78 || ^13.48",
+        "illuminate/redis": "^12.78 || ^13.48",
+        "illuminate/support": "^12.78 || ^13.48"
     },
     "suggest": {
         "ext-redis": "Build with Zstd for the default level 3 codec, including with Predis transport.",
         "ext-lz4": "Provides raw block compression for the optional LZ4 codec.",
-        "laravel/horizon": "Use Horizon 5.52.0 with the optional compact dashboard. Recheck compatibility before upgrading."
+        "laravel/horizon": "Horizon 5.52+ for compact job history and monitoring."
     },
     "autoload": {
         "psr-4": {
@@ -47,5 +47,8 @@
     },
     "scripts": {
         "test": "bash scripts/test.sh"
+    },
+    "conflict": {
+        "laravel/horizon": "<5.52 || >=6.0"
     }
 }

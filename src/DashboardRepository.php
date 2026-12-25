@@ -37,14 +37,17 @@ final class DashboardRepository extends RedisJobRepository
 
     private function frame($connection, JobPayload $payload): string
     {
+        if ($this->legacyEvent($connection, $payload)) {
+            return $payload->value;
+        }
+
         if ($payload instanceof DashboardPayload && $payload->frame() !== null) {
             return $payload->frame();
         }
 
         $options = config("queue.connections.$connection");
 
-        return (new Codec($options['codec'] ?? 'zstd', $options['threshold'] ?? 1024))
-            ->encode($payload->decoded);
+        return Codec::forConnection($options)->encode($payload->decoded);
     }
 
     private function timestamp(): string
@@ -59,21 +62,28 @@ final class DashboardRepository extends RedisJobRepository
 
     public function pushed($connection, $queue, JobPayload $payload)
     {
-        if ($this->legacyEvent($connection, $payload) || ! $this->enabled($connection)) {
+        if (! $this->enabled($connection)) {
             return parent::pushed($connection, $queue, $payload);
         }
 
         $keys = [$payload->id(), 'recent_jobs', 'pending_jobs'];
-        if ($payload instanceof DashboardPayload && $payload->rawDispatch) {
+        // Laravel queue:retry reuses the UUID, including across a switch
+        // back to JSON. Retire failure references for the previous dispatch.
+        if (($payload instanceof DashboardPayload && $payload->rawDispatch) || $this->legacyEvent($connection, $payload)) {
             array_push($keys, 'failed_jobs', 'recent_failed_jobs', 'completed_jobs', 'silenced_jobs', 'monitored_jobs');
+            foreach ($payload->tags() as $tag) {
+                $keys[] = 'failed:'.$tag;
+            }
         }
 
         Script::run($this->connection(), <<<'LUA'
-if #KEYS > 3 then
+local status = redis.call('hget', KEYS[1], 'status')
+if status and #KEYS > 3 then
     for i = 4, #KEYS do redis.call('zrem', KEYS[i], ARGV[1]) end
-    redis.call('hdel', KEYS[1], 'status', 'failed_at', 'exception', 'context', 'completed_at', 'reserved_at', 'delay')
+    redis.call('hdel', KEYS[1], 'failed_at', 'exception', 'context', 'completed_at', 'reserved_at', 'delay')
+elseif status and ARGV[9] == '1' then
+    return 0
 end
-if ARGV[9] == '1' and redis.call('hexists', KEYS[1], 'status') == 1 then return 0 end
 redis.call('zadd', KEYS[2], -ARGV[2], ARGV[1])
 redis.call('zadd', KEYS[3], -ARGV[2], ARGV[1])
 redis.call('hset', KEYS[1], 'id', ARGV[1], 'connection', ARGV[3], 'queue', ARGV[4],
@@ -89,15 +99,19 @@ LUA, count($keys), ...array_merge($keys, [$payload->id(), $this->timestamp(),
     /**
      * The ready list is visible before the migration event arrives. Never undo
      * a newer reservation or a terminal state, including during hash recovery.
-     * Pass one attempt per key. Only missing or legacy rows need a second call.
+     * Check the dispatch timestamp as well as the attempt number. A retry
+     * can reuse a UUID and reset attempts to zero. Only missing or legacy
+     * rows need a second call.
      */
     private function transition($connection, $queue, array $jobs, $delay, bool $restore = false): void
     {
         $keys = [];
-        $args = [$this->timestamp(), $delay === null ? '' : (string) $delay];
+        $args = [$this->timestamp(), $delay === null ? '' : (string) $delay, (int) $restore];
         foreach ($jobs as $payload) {
             $keys[] = $payload->id();
             $args[] = $payload->decoded['attempts'] ?? 0;
+            $args[] = $payload->decoded['pushedAt'] ?? '';
+            $args[] = ! $restore && $this->legacyEvent($connection, $payload) ? $payload->value : '';
         }
         if ($restore) {
             $payload = $jobs[0];
@@ -109,30 +123,35 @@ LUA, count($keys), ...array_merge($keys, [$payload->id(), $this->timestamp(),
 
         $missing = Script::run($this->connection(), <<<'LUA'
 local missing = {}
-local restore = #ARGV ~= #KEYS + 2
+local restore = ARGV[3] == '1'
 for i = 1, restore and 1 or #KEYS do
-    local key, attempt = KEYS[i], ARGV[i + 2]
-    local status = redis.call('hget', key, 'status')
-    local previous = tonumber(redis.call('hget', key, 'iq_attempts')) or -1
-    if status ~= 'completed' and status ~= 'failed' and previous <= tonumber(attempt) then
+    local key = KEYS[i]
+    local attempt, pushed, json = ARGV[i * 3 + 1], ARGV[i * 3 + 2], ARGV[i * 3 + 3]
+    local fields = redis.call('hmget', key, 'status', 'iq_attempts', 'iq_pushed')
+    local status, previous, active = fields[1], tonumber(fields[2]) or -1, fields[3]
+    local same = not active or active == '' or pushed == '' or pushed == active
+    if same and status ~= 'completed' and status ~= 'failed' and previous <= tonumber(attempt) then
         local complete = previous >= 0 and redis.call('hexists', key, 'payload') == 1
             and redis.call('hexists', key, 'id') == 1
         if not complete and restore then
-            redis.call('zadd', KEYS[2], -ARGV[1], ARGV[4])
-            redis.call('zadd', KEYS[3], -ARGV[1], ARGV[4])
-            redis.call('hset', key, 'id', ARGV[4], 'connection', ARGV[5], 'queue', ARGV[6],
-                'name', ARGV[7], 'payload', ARGV[8], 'created_at', ARGV[1])
+            redis.call('zadd', KEYS[2], -ARGV[1], ARGV[7])
+            redis.call('zadd', KEYS[3], -ARGV[1], ARGV[7])
+            redis.call('hset', key, 'id', ARGV[7], 'connection', ARGV[8], 'queue', ARGV[9],
+                'name', ARGV[10], 'payload', ARGV[11], 'created_at', ARGV[1], 'iq_pushed', pushed)
         end
         if not complete and not restore then
             missing[#missing + 1] = i
-        elseif ARGV[2] == '' then
-            redis.call('hset', key, 'status', 'reserved', 'iq_attempts', attempt,
-                'updated_at', ARGV[1], 'reserved_at', ARGV[1])
         else
-            redis.call('hset', key, 'status', 'pending', 'iq_attempts', attempt,
-                'updated_at', ARGV[1], 'delay', ARGV[2])
+            if json ~= '' and complete then redis.call('hset', key, 'payload', json) end
+            if ARGV[2] == '' then
+                redis.call('hset', key, 'status', 'reserved', 'iq_attempts', attempt,
+                    'updated_at', ARGV[1], 'reserved_at', ARGV[1])
+            else
+                redis.call('hset', key, 'status', 'pending', 'iq_attempts', attempt,
+                    'updated_at', ARGV[1], 'delay', ARGV[2])
+            end
+            if not complete then redis.call('expireat', key, ARGV[12]) end
         end
-        if not complete and restore then redis.call('expireat', key, ARGV[9]) end
     end
 end
 return missing
@@ -145,7 +164,7 @@ LUA, count($keys), ...$keys, ...$args);
 
     public function reserved($connection, $queue, JobPayload $payload)
     {
-        if ($this->legacyEvent($connection, $payload) || ! $this->enabled($connection)) {
+        if (! $this->enabled($connection)) {
             return parent::reserved($connection, $queue, $payload);
         }
 
@@ -154,7 +173,7 @@ LUA, count($keys), ...$keys, ...$args);
 
     public function released($connection, $queue, JobPayload $payload, $delay = 0)
     {
-        if ($this->legacyEvent($connection, $payload) || ! $this->enabled($connection)) {
+        if (! $this->enabled($connection)) {
             return parent::released($connection, $queue, $payload, $delay);
         }
 
@@ -163,7 +182,7 @@ LUA, count($keys), ...$keys, ...$args);
 
     public function migrated($connection, $queue, Collection $payloads)
     {
-        if ($this->legacyEvent($connection, $payloads->first()) || ! $this->enabled($connection)) {
+        if (! $this->enabled($connection)) {
             return parent::migrated($connection, $queue, $payloads);
         }
 
@@ -172,14 +191,37 @@ LUA, count($keys), ...$keys, ...$args);
         }
     }
 
+    /**
+     * Horizon omits the connection from its completion callback. During a
+     * rolling migration a late JSON completion may refer to a UUID already
+     * reused by queue:retry. Resolve only the routing fields, then compare
+     * the dispatch timestamp atomically in finish().
+     */
+    private function legacyLocation(JobPayload $payload): array
+    {
+        if (config('id-queue.dashboard') === true) {
+            foreach (config('queue.connections', []) as $options) {
+                if (($options['driver'] ?? null) === 'horizon-id' && ($options['migration'] ?? 'off') !== 'off') {
+                    return array_values($this->connection()->hmget($payload->id(), ['connection', 'queue']));
+                }
+            }
+        }
+
+        return [null, null];
+    }
+
     public function completed(JobPayload $payload, $failed = false, $silenced = false)
     {
-        if (! $payload instanceof DashboardPayload || ! $this->enabled($payload->connectionName)) {
+        [$connection, $queue] = $payload instanceof DashboardPayload
+            ? [$payload->connectionName, $payload->queueName]
+            : $this->legacyLocation($payload);
+
+        if (! $connection || ! $this->enabled($connection)) {
             return parent::completed($payload, $failed, $silenced);
         }
 
         // Laravel emits JobDeleted during fail(), followed by JobFailed.
-        if (! $failed && ! $this->finish($payload->connectionName, $payload->queueName, $payload,
+        if ($failed || ! $this->finish($connection, $queue, $payload,
             $silenced ? 'silenced_jobs' : 'completed_jobs', $this->completedJobExpires)) {
             return;
         }
@@ -191,7 +233,7 @@ LUA, count($keys), ...$keys, ...$args);
 
     public function remember($connection, $queue, JobPayload $payload)
     {
-        if ($this->legacyEvent($connection, $payload) || ! $this->enabled($connection)) {
+        if (! $this->enabled($connection)) {
             return parent::remember($connection, $queue, $payload);
         }
 
@@ -200,11 +242,13 @@ LUA, count($keys), ...$keys, ...$args);
 
     public function failed($exception, $connection, $queue, JobPayload $payload)
     {
-        if ($this->legacyEvent($connection, $payload) || ! $this->enabled($connection)) {
+        if (! $this->enabled($connection)) {
             return parent::failed($exception, $connection, $queue, $payload);
         }
 
-        $this->finish($connection, $queue, $payload, 'failed_jobs', $this->failedJobExpires, $exception);
+        if ($this->finish($connection, $queue, $payload, 'failed_jobs', $this->failedJobExpires, $exception)) {
+            $this->reconcileRetry($payload, true);
+        }
     }
 
     /**
@@ -230,7 +274,7 @@ if pushed and pushed ~= '' and ARGV[8] ~= '' and pushed ~= ARGV[8] then return 0
 local status = redis.call('hget', KEYS[1], 'status')
 local previous = tonumber(redis.call('hget', KEYS[1], 'iq_attempts')) or -1
 if previous > tonumber(ARGV[3]) or status == 'failed'
-    or (status == 'completed' and ARGV[5] ~= 'monitored_jobs') then return 0 end
+    or (status == 'completed' and ARGV[5] ~= 'monitored_jobs' and previous >= 0) then return 0 end
 if previous < 0 or redis.call('hexists', KEYS[1], 'payload') == 0 or redis.call('hexists', KEYS[1], 'id') == 0 then
     if not ARGV[9] then return -1 end
     redis.call('hset', KEYS[1], 'id', ARGV[1], 'connection', ARGV[9], 'queue', ARGV[10],
@@ -258,6 +302,47 @@ LUA;
         }
 
         return $result === 1;
+    }
+
+    /**
+     * Horizon dispatches the retry before linking it to its parent. By the
+     * time this runs the child may already have finished on another worker.
+     * Append and update in Redis so concurrent retries cannot lose each other.
+     */
+    public function storeRetryReference($id, $retryId)
+    {
+        Script::run($this->connection(), <<<'LUA'
+if redis.call('hexists', KEYS[1], 'id') == 0 then return 0 end
+local list = cjson.decode(redis.call('hget', KEYS[1], 'retried_by') or '[]')
+local status = redis.call('hget', KEYS[2], 'status')
+if status ~= 'completed' and status ~= 'failed' then status = 'pending' end
+for _, item in ipairs(list) do
+    if item.id == ARGV[1] then return 0 end
+end
+list[#list + 1] = {id = ARGV[1], status = status, retried_at = tonumber(ARGV[2])}
+redis.call('hset', KEYS[1], 'retried_by', cjson.encode(list))
+return 1
+LUA, 2, (string) $id, (string) $retryId, (string) $retryId, CarbonImmutable::now()->getTimestamp());
+    }
+
+    protected function updateRetryInformationOnParent(JobPayload $payload, $failed)
+    {
+        Script::run($this->connection(), <<<'LUA'
+local history = redis.call('hget', KEYS[1], 'retried_by')
+if not history then return 0 end
+local pushed = redis.call('hget', KEYS[2], 'iq_pushed')
+if pushed and pushed ~= '' and ARGV[3] ~= '' and pushed ~= ARGV[3] then return 0 end
+local list = cjson.decode(history)
+for _, item in ipairs(list) do
+    if item.id == ARGV[1] and item.status ~= ARGV[2] then
+        item.status = ARGV[2]
+        redis.call('hset', KEYS[1], 'retried_by', cjson.encode(list))
+        return 1
+    end
+end
+return 0
+LUA, 2, $payload->retryOf(), $payload->id(), $payload->id(), $failed ? 'failed' : 'completed',
+            $payload->decoded['pushedAt'] ?? '');
     }
 
     public function reconcileRetry(JobPayload $payload, bool $failed): void

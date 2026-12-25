@@ -1,10 +1,15 @@
 <?php
 
 // Simulate successive deploys with fresh QueueManagers and one unchanged connection name.
+use IdQueue\Compatibility\Framework;
 use IdQueue\Job;
+use IdQueue\ServiceProvider;
 use Illuminate\Contracts\Queue\ShouldBeEncrypted;
 use Illuminate\Queue\Console\RetryCommand;
 use Illuminate\Queue\RedisQueue;
+use Illuminate\Redis\Connections\Connection;
+use Illuminate\Redis\Connections\PhpRedisClusterConnection;
+use Illuminate\Redis\Connections\PredisClusterConnection;
 use Illuminate\Support\Carbon;
 use Laravel\Horizon\Contracts\JobRepository;
 use Laravel\Horizon\Jobs\RetryFailedJob;
@@ -95,8 +100,18 @@ $app->register(\IdQueue\ServiceProvider::class);
 $redis = app('redis')->connection();
 $dashboard = app('redis')->connection('horizon');
 $jobs = app(JobRepository::class);
-check($redis->isCluster() === $cluster && $dashboard->isCluster() === $cluster, 'Wrong Redis transport');
+check(Framework::isCluster($redis) === $cluster && Framework::isCluster($dashboard) === $cluster, 'Wrong Redis transport');
 $client = config('database.redis.client');
+if (! method_exists(Connection::class, 'hasHashTag')) {
+    // Laravel 12 lacks cluster-aware queue keys and Horizon may select the first seed.
+    $clusterClass = $client === 'phpredis' ? PhpRedisClusterConnection::class : PredisClusterConnection::class;
+    $unsupported = new $clusterClass($redis->client());
+    rejects(fn () => ServiceProvider::validateTransport($unsupported), 'Unsupported cluster connection accepted');
+    $horizonName = config('horizon.use');
+    config(['horizon.use' => 'legacy_cluster', 'database.redis.clusters.legacy_cluster' => [['host' => '127.0.0.1']]]);
+    rejects(fn () => ServiceProvider::validateTransport($dashboard, true), 'Cluster fallback to first seed accepted');
+    config(['horizon.use' => $horizonName, 'database.redis.clusters.legacy_cluster' => null]);
+}
 
 foreach (['redis-id', 'horizon-id'] as $driver) {
     MigrationProbe::$handled = [];

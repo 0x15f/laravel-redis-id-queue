@@ -2,8 +2,9 @@
 
 namespace IdQueue;
 
+use IdQueue\Compatibility\Framework;
+use IdQueue\Compatibility\InspectsQueues;
 use Illuminate\Queue\Attributes\Delay;
-use Illuminate\Queue\Jobs\InspectedJob;
 use Illuminate\Queue\RedisQueue;
 use Illuminate\Support\Collection;
 use Laravel\Horizon\Events\JobDeleted;
@@ -13,6 +14,7 @@ use Laravel\Horizon\Events\JobReleased;
 use Laravel\Horizon\Events\JobReserved;
 use Laravel\Horizon\Events\JobsMigrated;
 use Laravel\Horizon\JobPayload;
+use Laravel\Horizon\Stopwatch;
 use LogicException;
 use Throwable;
 
@@ -20,6 +22,7 @@ use function Illuminate\Support\enum_value;
 
 final class IdQueue extends RedisQueue
 {
+    use InspectsQueues;
     use ReadsLegacyQueues;
 
     private Codec $codec;
@@ -30,14 +33,16 @@ final class IdQueue extends RedisQueue
         parent::setConfig($config);
         $this->configureMigration($config);
         $this->horizon = $config['driver'] === 'horizon-id';
-        $this->codec = new Codec($config['codec'] ?? 'zstd', $config['threshold'] ?? 1024);
+        $this->codec = Codec::forConnection($config);
 
         return $this;
     }
 
     private function name($queue): string
     {
-        return $this->resolveQueue(enum_value($queue) ?: $this->default);
+        $name = enum_value($queue) ?: $this->default;
+
+        return method_exists($this, 'resolveQueue') ? $this->resolveQueue($name) : $name;
     }
 
     public function getQueue($queue)
@@ -70,8 +75,17 @@ final class IdQueue extends RedisQueue
         return $value;
     }
 
+    private function requireEncrypter($job): void
+    {
+        if (is_object($job) && $this->jobShouldBeEncrypted($job)
+            && ! $this->container->bound(\Illuminate\Contracts\Encryption\Encrypter::class)) {
+            throw new LogicException('An encrypted queue job requires a Laravel encrypter.');
+        }
+    }
+
     public function push($job, $data = '', $queue = null)
     {
+        $this->requireEncrypter($job);
         if ($this->writeLegacy) {
             return $this->legacy()->push($job, $data, $queue);
         }
@@ -81,6 +95,7 @@ final class IdQueue extends RedisQueue
 
     public function later($delay, $job, $data = '', $queue = null)
     {
+        $this->requireEncrypter($job);
         if ($this->writeLegacy) {
             return $this->legacy()->later($delay, $job, $data, $queue);
         }
@@ -154,7 +169,9 @@ final class IdQueue extends RedisQueue
     public function bulk($jobs, $data = '', $queue = null)
     {
         foreach ($jobs as $job) {
-            $delay = is_object($job) ? $this->getAttributeValue($job, Delay::class, 'delay') : null;
+            $delay = is_object($job) && method_exists($this, 'getAttributeValue')
+                ? $this->getAttributeValue($job, Delay::class, 'delay')
+                : ($job->delay ?? null);
             $delay === null
                 ? $this->push($job, $data, $queue)
                 : $this->later($delay, $job, $data, $queue);
@@ -222,8 +239,15 @@ final class IdQueue extends RedisQueue
             enum_value($queue) ?: $this->default, $id, $token);
         if ($this->horizon) {
             try {
-                $this->reservedEvent($queue, new JobReserved('{}'), $job);
+                try {
+                    $this->reservedEvent($queue, new JobReserved('{}'), $job);
+                } finally {
+                    if ($this->container->resolved(Stopwatch::class)) {
+                        $job->horizonTimer = $this->container->make(Stopwatch::class)->timers[$job->getJobId()] ?? null;
+                    }
+                }
             } catch (Throwable $error) {
+                $this->forgetTimer($job);
                 $store->defer($id, $token, $this->currentTime() + 60);
                 throw $error;
             }
@@ -254,29 +278,52 @@ final class IdQueue extends RedisQueue
         return $receipts->replay($limit, $this->currentTime());
     }
 
+    // A retry can run on another process. Drop the releasing worker's
+    // timer without touching a newer reservation that shares its UUID.
+    private function forgetTimer(Job $job): void
+    {
+        if ($job->horizonTimer === null) {
+            return;
+        }
+
+        $watch = $this->container->make(Stopwatch::class);
+        $id = $job->getJobId();
+        if (($watch->timers[$id] ?? null) === $job->horizonTimer) {
+            $watch->forget($id);
+        }
+    }
+
     public function deleteReserved($queue, $job)
     {
         if ($job->acknowledged) {
             return;
         }
 
-        $receipts = $this->receipts($queue);
-        $job->acknowledged = $this->store($queue)->ack(
-            $job->member, $job->token, $receipts ? DashboardReceipts::header($job) : null, $this->currentTime() + 60
-        );
-        if ($job->acknowledged && $this->horizon) {
-            $this->reservedEvent($queue, new JobDeleted($job, '{}'), $job);
-            // For failures the separate JobFailed event runs after delete().
-            if (! $job->hasFailed()) {
-                $receipts?->forget($job->member);
+        try {
+            $receipts = $this->receipts($queue);
+            $job->acknowledged = $this->store($queue)->ack(
+                $job->member, $job->token, $receipts ? DashboardReceipts::header($job) : null, $this->currentTime() + 60
+            );
+            if ($job->acknowledged && $this->horizon) {
+                $this->reservedEvent($queue, new JobDeleted($job, '{}'), $job);
+                // For failures the separate JobFailed event runs after delete().
+                if (! $job->hasFailed()) {
+                    $receipts?->forget($job->member);
+                }
             }
+        } finally {
+            $this->forgetTimer($job);
         }
     }
 
     public function deleteAndRelease($queue, $job, $delay)
     {
-        if ($this->store($queue)->release($job->member, $job->token, $this->availableAt($delay)) && $this->horizon) {
-            $this->reservedEvent($queue, new JobReleased('{}', $delay), $job);
+        try {
+            if ($this->store($queue)->release($job->member, $job->token, $this->availableAt($delay)) && $this->horizon) {
+                $this->reservedEvent($queue, new JobReleased('{}', $delay), $job);
+            }
+        } finally {
+            $this->forgetTimer($job);
         }
     }
 
@@ -320,9 +367,9 @@ final class IdQueue extends RedisQueue
     private function inspect($queue, string $state): Collection
     {
         $jobs = collect($this->store($queue)->inspect($state))
-            ->map(fn ($pair) => InspectedJob::fromPayload($this->expanded($pair), queue: $this->name($queue)));
+            ->map(fn ($pair) => Framework::inspected($this->expanded($pair), $this->name($queue)));
 
-        return $this->readLegacy ? $jobs->concat($this->legacy()->{$state.'Jobs'}($queue)) : $jobs;
+        return $this->readLegacy ? $jobs->concat($this->inspectLegacy($queue, $state)) : $jobs;
     }
 
     public function pendingJobs($queue = null): Collection
@@ -376,7 +423,7 @@ final class IdQueue extends RedisQueue
                     $key = substr($key, strlen($prefix));
                     if ($legacy && preg_match('/^queues:(.+?)(?::(?:delayed|reserved|notify))?$/D', $key, $m)) {
                         $name = $m[1];
-                        if ($redis->isCluster() && ! isset($known[$name]) && preg_match('/^\{([^{}]+)\}$/D', $name, $wrapped)) {
+                        if (Framework::isCluster($redis) && ! isset($known[$name]) && preg_match('/^\{([^{}]+)\}$/D', $name, $wrapped)) {
                             $name = $wrapped[1];
                         }
                         $names[$name] = true;

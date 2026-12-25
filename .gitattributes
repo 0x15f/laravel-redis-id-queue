@@ -8,3 +8,4 @@
 /checks export-ignore
 /scripts export-ignore
 /tests export-ignore
+/compatibility export-ignore

@@ -1,0 +1,260 @@
+<?php
+
+declare(strict_types=1);
+
+use IdQueue\ServiceProvider;
+use IdQueue\Store;
+use Illuminate\Redis\RedisManager;
+use Illuminate\Support\Carbon;
+use Laravel\Horizon\Contracts\JobRepository;
+use Laravel\Horizon\Events\JobDeleted;
+use Laravel\Horizon\Events\JobPending;
+
+use function Orchestra\Testbench\container;
+
+function check(bool $ok, string $message): void
+{
+    if (! $ok) {
+        throw new RuntimeException($message);
+    }
+}
+
+class PressureProbe
+{
+    public static int $runs = 0;
+
+    public function handle(): void
+    {
+        self::$runs++;
+    }
+}
+
+check(isset($argv[1]) && is_file($argv[1].'/vendor/autoload.php') && chdir($argv[1]), 'Pass the Horizon checkout');
+$loader = require 'vendor/autoload.php';
+$loader->addPsr4('IdQueue\\', __DIR__.'/../src/');
+$client = getenv('REDIS_CLIENT');
+check(getenv('REDIS_PORT') === '16845' && in_array($client, ['phpredis', 'predis'], true), 'Run scripts/pressure.sh');
+$prefix = 'pressure_'.bin2hex(random_bytes(8));
+foreach ([
+    'QUEUE_CONNECTION' => 'redis', 'CACHE_STORE' => 'array',
+    'REDIS_HOST' => '127.0.0.1', 'REDIS_PREFIX' => "$prefix:queue:",
+    'HORIZON_PREFIX' => "$prefix:horizon:",
+    'APP_KEY' => 'base64:'.base64_encode(random_bytes(32)),
+] as $key => $value) {
+    $_SERVER[$key] = $_ENV[$key] = $value;
+}
+
+$app = container()->createApplication();
+set_exception_handler(static function (Throwable $e): never {
+    fwrite(STDERR, $e.PHP_EOL);
+    exit(1);
+});
+foreach (['default', 'horizon'] as $name) {
+    $cfg = config("database.redis.$name");
+    check($cfg['host'] === '127.0.0.1' && (int) $cfg['port'] === 16845 && empty($cfg['url']), 'Unsafe Redis target');
+}
+check(config('database.redis.client') === $client && config('database.redis.options.prefix') === "$prefix:queue:" &&
+    config('database.redis.horizon.options.prefix') === "$prefix:horizon:", 'Unexpected Redis config');
+config(['id-queue.dashboard' => true]);
+$app->register(\IdQueue\ServiceProvider::class);
+$admin = new Redis;
+$admin->connect('127.0.0.1', 16845, 2);
+$run = getenv('IDQ_TEST_NODE');
+check($run && $run === $admin->info('server')['run_id'], 'Refusing to alter an unrelated Redis server');
+check($admin->config('GET', 'maxmemory-policy')['maxmemory-policy'] === 'noeviction', 'Expected noeviction');
+$capacity = $admin->config('GET', 'maxmemory')['maxmemory'];
+check((int) $capacity === 64 * 1024 * 1024, 'Unexpected memory limit');
+$redis = app('redis')->connection();
+$dashboard = app('redis')->connection('horizon');
+
+function rejectUnderPressure(Redis $admin, callable $action): void
+{
+    $limit = $admin->config('GET', 'maxmemory')['maxmemory'];
+    check((bool) $admin->config('SET', 'maxmemory', '1'), 'Cannot set memory limit');
+    try {
+        $action();
+    } catch (Throwable $e) {
+        check(str_contains($e->getMessage(), 'OOM'), 'Unexpected error: '.$e);
+        return;
+    } finally {
+        check((bool) $admin->config('SET', 'maxmemory', $limit), 'Cannot restore memory limit');
+    }
+    throw new LogicException('Write appeared successful despite Redis being over capacity');
+}
+
+$base = 'idq:{pressure}';
+$store = new Store($redis, $base, true);
+$body = (new IdQueue\Codec)->encode(['catalog' => str_repeat("shirt\0", 12000)]);
+$store->push('a', $body, 0, null);
+
+rejectUnderPressure($admin, fn () => $store->reserve('failed', 90));
+check($store->counts() === [1, 0, 0] && $redis->lindex($base, 0) === 'a' && $redis->llen("$base:notify") === 1,
+    'Rejected reservation lost a ready job');
+check($store->reserve('lease', 90) === ['a', $body, 0], 'Rejected reservation consumed an attempt');
+$attempts = [
+    fn () => $store->ack('a', 'lease', "completion\n", 120),
+    fn () => $store->release('a', 'lease', 120),
+    fn () => $store->defer('a', 'lease', 120),
+    fn () => $store->quarantine('a', 'lease'),
+    fn () => $store->migrate(100, 1),
+];
+foreach ($attempts as $action) {
+    rejectUnderPressure($admin, $action);
+    check($store->counts() === [0, 0, 1] && $redis->hget("$base:leases", 'a') === 'lease'
+        && $store->inspect('reserved') === [[$body, 1]] && $redis->hget("$base:mirror", 'a') === $body,
+        'Failed transition changed the reservation');
+    foreach (['receipts', 'receipt-due', 'quarantine', 'notify'] as $suffix) {
+        check(! $redis->exists("$base:$suffix"), "Incomplete transition created $suffix");
+    }
+}
+check($store->migrate(100, 1) === [[$body, 1]], 'Expired lease did not migrate after recovery');
+check($store->reserve('new', 200) === ['a', $body, 1], 'Recovered item is missing');
+check(! $store->ack('a', 'lease') && $store->ack('a', 'new'), 'Old worker could delete or current worker could not delete');
+check($store->counts() === [0, 0, 0], 'Stuck reservation');
+echo "PASS $client rejected ID transitions and lease recovery\n";
+
+if ($client === 'predis') {
+    // Stock RedisQueue ignores an ErrorInterface returned from EVAL.
+    $unsafe = new RedisManager($app, $client, ['default' => [
+        'host' => '127.0.0.1', 'port' => 16845, 'options' => ['exceptions' => false],
+    ]]);
+    try {
+        ServiceProvider::validateTransport($unsafe->connection());
+        throw new LogicException('Accepted silent Predis errors during JSON rollout');
+    } catch (InvalidArgumentException $e) {
+        check(str_contains(strtolower($e->getMessage()), 'exception'), 'Unexpected Predis rejection');
+    }
+}
+
+foreach (['redis-id', 'horizon-id'] as $driver) {
+    foreach (['legacy', 'id'] as $mode) {
+        $name = "$driver-$mode";
+        config(["queue.connections.$name" => [
+            'driver' => $driver, 'migration' => $mode, 'connection' => 'default', 'queue' => $name,
+            'mirror_bodies' => true, 'dashboard_receipts' => $driver === 'horizon-id',
+        ]]);
+        $q = app('queue')->connection($name);
+        rejectUnderPressure($admin, fn () => $q->push(new PressureProbe));
+        rejectUnderPressure($admin, fn () => $q->later(30, new PressureProbe));
+        check($q->size() === 0, 'Rejected write left a queued job');
+        $key = $q->getQueue(null);
+        foreach (['attempts', 'bodies', 'mirror', 'notify'] as $suffix) {
+            check(! $redis->exists("$key:$suffix"), "Rejected write leaked $suffix");
+        }
+        $id = $q->push(new PressureProbe);
+        $reserved = $q->pop();
+        check($reserved->getJobId() === $id, 'Recovered job missing');
+        $reserved->fire();
+        check($q->size() === 0, 'Queue did not drain');
+        echo "PASS $client $driver $mode pressure rejection and restart\n";
+    }
+}
+
+// Reject the actual Horizon write immediately after the queue script commits.
+// Run in a private process and restore the prior event listeners after the fault.
+function interruptDashboard(string $type, callable $action, Redis $admin): void
+{
+    $bus = app('events');
+    $listeners = $bus->getListeners($type);
+    check(count($listeners) > 0, 'No Horizon listeners registered');
+    $bus->forget($type);
+    $bus->listen($type, function ($event) use ($admin, $listeners, $type) {
+        rejectUnderPressure($admin, fn () => $listeners[0]($type, [$event]));
+        throw new RuntimeException('Injected dashboard write failure');
+    });
+    try {
+        $action();
+        throw new LogicException('Horizon error went unreported');
+    } catch (RuntimeException $e) {
+        check($e->getMessage() === 'Injected dashboard write failure', $e->getMessage());
+    } finally {
+        $bus->forget($type);
+        foreach ($listeners as $listener) {
+            $bus->listen($type, fn ($event) => $listener($type, [$event]));
+        }
+    }
+}
+
+$q = app('queue')->connection('horizon-id-id');
+$jobs = app(JobRepository::class);
+interruptDashboard(JobPending::class, fn () => $q->push(new PressureProbe), $admin);
+check($q->size() === 1, 'An accepted enqueue was lost after a dashboard failure');
+$job = $q->pop();
+$id = $job->getJobId();
+check($jobs->getJobs([$id])->sole()->status === 'reserved', 'Missing Horizon record after recovery');
+interruptDashboard(JobDeleted::class, fn () => $job->fire(), $admin);
+check($q->size() === 0 && $q->diagnostics()['receipts'] === 1, 'Lost acknowledgement or receipt');
+Carbon::setTestNow(Carbon::now()->addSeconds(61));
+check($q->repairDashboard() === 1 && $q->repairDashboard() === 0, 'Failed receipt replay');
+check($jobs->getJobs([$id])->sole()->status === 'completed', 'Unrepaired completion');
+check(PressureProbe::$runs === 5, 'Dashboard replay changed execution count');
+echo "PASS $client committed work survived Horizon pressure and receipt replay\n";
+
+// Stock JSON jobs keep Laravel's release / delete semantics. An OOM reported by
+// Horizon may arrive after a successful queue transition. Verify membership.
+foreach (['redis-id-legacy', 'horizon-id-legacy'] as $name) {
+    $q = app('queue')->connection($name);
+    foreach (['reserve', 'release', 'ack', 'migrate'] as $op) {
+        $id = $q->push(new PressureProbe);
+        $job = $op === 'reserve' ? null : $q->pop();
+        if ($op === 'migrate') {
+            $job->release(0);
+        }
+        try {
+            check((bool) $admin->config('SET', 'maxmemory', '1'), 'Cannot set memory limit');
+            match ($op) {
+                'reserve', 'migrate' => $q->pop(),
+                'release' => $job->release(0),
+                'ack' => $job->delete(),
+            };
+        } catch (Throwable $error) {
+            check(str_contains($error->getMessage(), 'OOM'), 'Unexpected legacy failure: '.$error);
+        } finally {
+            check((bool) $admin->config('SET', 'maxmemory', $capacity), 'Cannot restore memory limit');
+        }
+        check($q->size() === ($op === 'ack' ? 0 : 1), "Lost or duplicated stock job during $op");
+        if ($op !== 'ack') {
+            Carbon::setTestNow(Carbon::now()->addSeconds(95));
+            try {
+                $remaining = $q->pop();
+                check($remaining && $remaining->getJobId() === $id, "Failed recovery after $op");
+                $remaining->delete();
+                check($q->size() === 0, 'Unexpected backlog');
+            } finally {
+                Carbon::setTestNow();
+            }
+        }
+    }
+    echo "PASS $client $name stock queue membership under pressure\n";
+}
+
+// Let the mirrored backlog cross a real memory ceiling without injecting errors.
+$frame = (new IdQueue\Codec('none'))->encode(['data' => str_repeat('x', 65536)]);
+$limit = (int) $admin->info('memory')['used_memory'] + 2 * 1024 * 1024;
+$accepted = [];
+try {
+    check((bool) $admin->config('SET', 'maxmemory', (string) $limit), 'Cannot set test ceiling');
+    for ($i = 0; $i < 100; $i++) {
+        $id = "bulk-$i";
+        try {
+            $store->push($id, $frame, 0, null);
+            $accepted[] = $id;
+        } catch (Throwable $error) {
+            check(str_contains($error->getMessage(), 'OOM'), 'Unexpected rejection: '.$error);
+            break;
+        }
+    }
+} finally {
+    check((bool) $admin->config('SET', 'maxmemory', $capacity), 'Cannot restore memory limit');
+}
+$n = count($accepted);
+check($n > 0 && $n < 100 && $store->counts() === [$n, 0, 0], 'Expected a partially admitted batch');
+foreach (['bodies', 'attempts', 'mirror'] as $suffix) {
+    check($redis->hlen("$base:$suffix") === $n, "Incomplete or orphaned $suffix");
+}
+foreach ($accepted as $id) {
+    check($store->reserve('drain', 300) === [$id, $frame, 0] && $store->ack($id, 'drain'), 'Partial batch diverged');
+}
+check($store->counts() === [0, 0, 0] && ! $redis->exists("$base:notify"), 'Backlog did not drain');
+check($admin->info('stats')['evicted_keys'] === 0, 'Unexpected eviction');
+echo "PASS $client drained all $n accepted jobs after saturation, no evictions\n";

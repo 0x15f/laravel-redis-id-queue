@@ -2,6 +2,8 @@
 
 Run the commands from the repository root in one Bash session. The [recorded results](BENCHMARK.md) can be rebuilt offline with Python 3.10+ and its standard library. A fresh run also needs PHP, Testbench and isolated Redis instances.
 
+For the 0.3 rollout, see the [validation report](docs/Validation.md), [encrypted benchmarks](docs/EncryptedBenchmarks.md), [worker crash test](docs/Soak.md) and [memory pressure checks](docs/Pressure.md). Run pressure and failover tests on isolated disposable infrastructure. The commands below reproduce the original dashboard matrix.
+
 ## Rebuild the supplied results
 
 This function writes the CSVs, an offline explorer and the Markdown report in a scratch directory. The original files stay intact.

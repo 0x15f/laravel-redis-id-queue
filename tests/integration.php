@@ -248,11 +248,15 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         $failures = [];
         $failedId = $queue->push($probe);
         CompressionProbe::$fail = true;
-        Worker::$reportJobExceptions = false;
+        if (property_exists(Worker::class, 'reportJobExceptions')) {
+            Worker::$reportJobExceptions = false;
+        }
         try {
             $worker->runNextJob($name, $name, $workerOptions);
         } finally {
-            Worker::$reportJobExceptions = true;
+            if (property_exists(Worker::class, 'reportJobExceptions')) {
+                Worker::$reportJobExceptions = true;
+            }
             CompressionProbe::$fail = false;
         }
         check(count($failures) === 1 && $failures[0]->job->getJobId() === $failedId, 'Missing worker failure');

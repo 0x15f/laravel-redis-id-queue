@@ -1,6 +1,6 @@
 # Redis Cluster
 
-Both `redis-id` and `horizon-id` work with native Redis Cluster. The queue and Horizon can use the same cluster, separate clusters or a mix of standalone and clustered connections. A queue and its workers must agree on the backend, Redis prefix and queue name.
+On Laravel 13.48+ (13.x), both `redis-id` and `horizon-id` work with native Redis Cluster. The queue and Horizon can use the same cluster, separate clusters or a mix of standalone and clustered connections. A queue and its workers must agree on the backend, Redis prefix and queue name.
 
 ## Configure the connection
 

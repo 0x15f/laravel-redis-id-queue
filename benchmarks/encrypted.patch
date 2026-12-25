@@ -1,0 +1,52 @@
+--- horizon.php
++++ horizon.php
+@@ -14 +14 @@
+-final class CompressionBenchJob
++final class CompressionBenchJob implements \Illuminate\Contracts\Queue\ShouldQueue, \Illuminate\Contracts\Queue\ShouldBeEncrypted
+@@ -67 +67,2 @@
+-$mode = 'horizon';
++$mode = 'encrypted-horizon';
++$enabled = getenv('BENCH_COMPRESS_ENCRYPTED') === '1';
+@@ -97,0 +99 @@
++    'APP_KEY' => 'base64:'.base64_encode(random_bytes(32)),
+@@ -111,0 +114 @@
++    'compress_encrypted' => $enabled,
+@@ -127,0 +131,4 @@
++}
++if ($port !== 16386 || ! getenv('BENCH_REDIS_ID')
++    || $client->info('server')['run_id'] !== getenv('BENCH_REDIS_ID')) {
++    throw new RuntimeException('Unexpected disposable instance');
+@@ -186,2 +193,2 @@
+-// This phase includes JSON parsing and verification of each serialized job and its index.
+-$readDashboard = function () use ($repo, &$ids, $expected) {
++// The dashboard returns ciphertext. Verify decrypted contents once outside timing.
++$readDashboard = function (bool $check = false) use ($repo, &$ids, $expected) {
+@@ -198 +205,2 @@
+-                || ! is_string($command) || hash('xxh3', $command) !== $expected[$index]) {
++                || ! is_string($command) || str_starts_with($command, 'O:')
++                || ($check && hash('xxh3', app('encrypter')->decrypt($command)) !== $expected[$index])) {
+@@ -216,0 +225 @@
++    $dashboardBody = app('redis')->connection('horizon')->hget($ids[$i], 'payload');
+@@ -221,0 +231,3 @@
++        if ($id !== $dashboardBody || hash('xxh3', app('encrypter')->decrypt($payload['data']['command'])) !== $expected[$i]) {
++            throw new RuntimeException('Incorrect stock ciphertext');
++        }
+@@ -230,0 +243,7 @@
++    if ($bytes !== $dashboardBody) {
++        throw new RuntimeException('Queue and compact dashboard bodies differ');
++    }
++    $decoded = (new Codec('none'))->decode($bytes);
++    if (hash('xxh3', app('encrypter')->decrypt($decoded['data']['command'])) !== $expected[$i]) {
++        throw new RuntimeException('Incorrect ID queue ciphertext');
++    }
+@@ -233 +252 @@
+-    if ($marked && $actual !== $algorithm) {
++    if ($marked !== str_starts_with($bytes, "IQ\x02") || ($marked && (! $enabled || $actual !== $algorithm))) {
+@@ -241 +260 @@
+-unset($id, $bytes, $actual, $payload);
++unset($id, $bytes, $actual, $payload, $decoded, $dashboardBody);
+@@ -257,0 +277 @@
++$readDashboard(true);
+@@ -260 +280 @@
+-echo json_encode(compact('mode', 'codec', 'kind', 'size', 'n', 'repeat', 'monitored', 'compressed',
++echo json_encode(compact('mode', 'enabled', 'codec', 'kind', 'size', 'n', 'repeat', 'monitored', 'compressed',

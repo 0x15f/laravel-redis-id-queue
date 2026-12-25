@@ -2,6 +2,7 @@
 
 namespace IdQueue;
 
+use IdQueue\Compatibility\Framework;
 use Illuminate\Queue\Connectors\ConnectorInterface;
 use Illuminate\Queue\QueueManager;
 use Illuminate\Redis\Connections\Connection;
@@ -14,11 +15,24 @@ final class ServiceProvider extends Provider
     public function register(): void
     {
         $this->mergeConfigFrom(__DIR__.'/../config/id-queue.php', 'id-queue');
+        if ($this->app->runningInConsole()) {
+            $this->publishes([__DIR__.'/../config/id-queue.php' => config_path('id-queue.php')], 'id-queue-config');
+        }
     }
 
     public static function validateTransport(Connection $transport, bool $dashboard = false): void
     {
+        if ($dashboard && ! method_exists(Connection::class, 'hasHashTag')
+            && config('database.redis.clusters.'.config('horizon.use', 'default')) !== null) {
+            // Older Horizon integrations silently resolve a cluster to its first seed.
+            throw new InvalidArgumentException('A clustered Horizon repository requires Laravel 13.48 or later.');
+        }
+
         $client = $transport->client();
+        if ($client instanceof \Predis\Client && ! $client->getOptions()->exceptions) {
+            throw new InvalidArgumentException('Predis must throw exceptions on Redis errors.');
+        }
+
         if (($client instanceof \Redis || $client instanceof \RedisCluster) && (
             $client->getOption(\Redis::OPT_SERIALIZER) !== \Redis::SERIALIZER_NONE
             || (defined('Redis::OPT_COMPRESSION') && $client->getOption(\Redis::OPT_COMPRESSION) !== \Redis::COMPRESSION_NONE)
@@ -26,7 +40,7 @@ final class ServiceProvider extends Provider
             throw new InvalidArgumentException('Use a Redis connection without client compression or serialization. Set the queue codec instead.');
         }
 
-        if (! $transport->isCluster()) {
+        if (! Framework::isCluster($transport)) {
             return;
         }
 
@@ -76,6 +90,9 @@ final class ServiceProvider extends Provider
 
     public function boot(QueueManager $queues): void
     {
+        Rollout::apply($this->app['config'], $queues,
+            $this->app->getProvider(\Laravel\Horizon\HorizonServiceProvider::class) !== null);
+
         if (! in_array(config('id-queue.dashboard'), [false, true, 'read'], true)) {
             throw new InvalidArgumentException('ID_QUEUE_DASHBOARD must be false, read or true.');
         }
@@ -85,7 +102,9 @@ final class ServiceProvider extends Provider
         }
         if (config('id-queue.dashboard') && class_exists(\Laravel\Horizon\Repositories\RedisJobRepository::class)) {
             if (config('id-queue.dashboard') === true) {
-                $this->app->bind(\Laravel\Horizon\Listeners\UpdateJobMetrics::class, HorizonMetrics::class);
+                if (! method_exists(\Laravel\Horizon\Repositories\RedisMetricsRepository::class, 'incrementQueueAndJob')) {
+                    $this->app->bind(\Laravel\Horizon\Listeners\UpdateJobMetrics::class, HorizonMetrics::class);
+                }
                 $this->app->extend(\Laravel\Horizon\Contracts\TagRepository::class, function ($tags) {
                     return $tags::class === \Laravel\Horizon\Repositories\RedisTagRepository::class
                         ? new HorizonTags($tags->redis)
@@ -126,6 +145,9 @@ final class ServiceProvider extends Provider
                         throw new InvalidArgumentException('Dashboard receipts require horizon-id and ID_QUEUE_DASHBOARD=true.');
                     }
 
+                    if (array_key_exists('retry_after', $config) && $config['retry_after'] === null) {
+                        throw new InvalidArgumentException('ID queues need a finite retry_after greater than your longest worker timeout.');
+                    }
                     foreach (['retry_after', 'block_for', 'migration_batch_size'] as $option) {
                         if (isset($config[$option]) && ! filter_var($config[$option], FILTER_VALIDATE_INT, [
                             'options' => ['min_range' => 1],
@@ -134,6 +156,11 @@ final class ServiceProvider extends Provider
                         }
                     }
 
+                    foreach (['mirror_bodies', 'dashboard_receipts', 'compress_encrypted'] as $flag) {
+                        if (isset($config[$flag]) && ! is_bool($config[$flag])) {
+                            throw new InvalidArgumentException("$flag must be a boolean.");
+                        }
+                    }
                     Codec::assertAvailable($config['required_codecs'] ?? []);
 
                     $transport = app('redis')->connection($config['connection'] ?? 'default');

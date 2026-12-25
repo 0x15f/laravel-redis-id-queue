@@ -15,6 +15,7 @@ use Throwable;
 final class Job extends RedisJob
 {
     public bool $acknowledged = false;
+    public ?float $horizonTimer = null;
 
     public function __construct(
         Container $container,

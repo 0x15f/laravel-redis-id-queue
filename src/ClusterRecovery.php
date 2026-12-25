@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace IdQueue;
 
+use IdQueue\Compatibility\Framework;
 use Illuminate\Container\Container;
 use Illuminate\Redis\Connections\Connection;
 use Illuminate\Redis\RedisManager;
@@ -24,7 +25,7 @@ final class ClusterRecovery
         try {
             return $operation();
         } catch (RedisClusterException|ServerException|ConnectionException $error) {
-            if (! $connection->isCluster() || ($error instanceof ServerException
+            if (! Framework::isCluster($connection) || ($error instanceof ServerException
                 && ! preg_match('/^(MOVED|ASK|TRYAGAIN|CLUSTERDOWN|READONLY)\b/', $error->getMessage()))) {
                 throw $error;
             }

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace IdQueue\Console;
 
+use IdQueue\Compatibility\Framework;
 use IdQueue\Codec;
 use IdQueue\IdQueue;
 use IdQueue\ServiceProvider;
@@ -35,6 +36,13 @@ final class CheckQueue extends Command
 
         $codecs = array_unique(array_merge([$config['codec'] ?? 'zstd'], $config['required_codecs'] ?? []));
         Codec::assertAvailable($codecs);
+        if ($config['compress_encrypted'] ?? false) {
+            $cipher = app(\Illuminate\Contracts\Encryption\Encrypter::class);
+            $probe = random_bytes(32);
+            if ($cipher->decrypt($cipher->encrypt($probe, false), false) !== $probe) {
+                throw new \RuntimeException('Laravel encrypter round trip failed.');
+            }
+        }
         if ($driver === 'horizon-id' && config('id-queue.dashboard')) {
             $dashboard = app('redis')->connection('horizon');
             ServiceProvider::validateTransport($dashboard, true);
@@ -46,8 +54,12 @@ final class CheckQueue extends Command
         $this->line(json_encode([
             'connection' => $name,
             'queue' => $target,
-            'cluster' => $queue->getConnection()->isCluster(),
+            'cluster' => Framework::isCluster($queue->getConnection()),
             'migration' => $migration,
+            'driver' => $driver,
+            'dashboard' => $driver === 'horizon-id' ? config('id-queue.dashboard') : false,
+            'compress_encrypted' => $config['compress_encrypted'] ?? false,
+            'retry_after' => $config['retry_after'] ?? 90,
             'codecs' => array_values($codecs),
         ] + $state, JSON_THROW_ON_ERROR));
 

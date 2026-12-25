@@ -1,0 +1,170 @@
+<?php
+
+use IdQueue\DashboardPayload;
+use IdQueue\DashboardRepository;
+use Illuminate\Contracts\Encryption\Encrypter;
+use Illuminate\Contracts\Queue\ShouldBeEncrypted;
+use Illuminate\Support\Str;
+use Laravel\Horizon\Contracts\JobRepository;
+use Laravel\Horizon\Contracts\TagRepository;
+use Laravel\Horizon\Horizon;
+use Laravel\Horizon\JobPayload;
+
+use function Orchestra\Testbench\container;
+
+function verify(bool $ok, string $why): void
+{
+    if (! $ok) {
+        throw new RuntimeException($why);
+    }
+    $GLOBALS['checks']++;
+}
+
+function history(DashboardRepository $jobs, string $id): array
+{
+    $record = $jobs->findFailed($id);
+    verify($record !== null, 'Missing failed parent');
+    $refs = json_decode($record->retried_by, true, flags: JSON_THROW_ON_ERROR);
+    verify(count($refs) === count(array_unique(array_column($refs, 'id'))), 'Duplicate retry reference');
+
+    return array_column($refs, 'status', 'id');
+}
+
+$checks = 0;
+$cluster = in_array('--cluster', $argv, true);
+$client = getenv('REDIS_CLIENT');
+verify(in_array($client, ['phpredis', 'predis'], true), 'Use PhpRedis or Predis');
+verify(getenv('REDIS_PORT') === '16382', 'Use disposable Redis');
+chdir($argv[1]);
+$loader = require 'vendor/autoload.php';
+$loader->addPsr4('IdQueue\\', __DIR__.'/../src/');
+
+final class HistoryProbe implements ShouldBeEncrypted
+{
+    public string $body;
+
+    public function __construct()
+    {
+        $this->body = str_repeat('private-product-row', 400);
+    }
+
+    public function tags(): array
+    {
+        return ['history:probe'];
+    }
+
+    public function handle(): void {}
+}
+
+$prefix = 'history_'.bin2hex(random_bytes(8));
+foreach ([
+    'REDIS_HOST' => '127.0.0.1',
+    'REDIS_PREFIX' => "$prefix:queue:",
+    'HORIZON_PREFIX' => "$prefix:horizon:",
+    'CACHE_STORE' => 'array',
+    'QUEUE_CONNECTION' => 'redis',
+    'APP_KEY' => 'base64:'.base64_encode(random_bytes(32)),
+] as $key => $value) {
+    $_ENV[$key] = $_SERVER[$key] = $value;
+}
+$app = container()->createApplication();
+set_exception_handler(static function (Throwable $e): never {
+    fwrite(STDERR, $e.PHP_EOL);
+    exit(1);
+});
+foreach (['default', 'horizon'] as $name) {
+    $options = config("database.redis.$name");
+    verify($options['host'] === '127.0.0.1' && (int) $options['port'] === 16382 && empty($options['url']), 'Unsafe Redis target');
+}
+if ($cluster) {
+    $seeds = array_map(fn ($port) => ['host' => '127.0.0.1', 'port' => $port], [17400, 17401, 17402]);
+    config(['database.redis' => [
+        'client' => $client,
+        'options' => ['cluster' => 'redis', 'prefix' => "$prefix:queue:"],
+        'clusters' => ['default' => $seeds],
+    ]]);
+    Horizon::use('default');
+    $app->forgetInstance('redis');
+}
+config([
+    'id-queue.dashboard' => true,
+    'queue.connections.history' => [
+        'driver' => 'horizon-id', 'connection' => 'default', 'queue' => 'orders',
+        'dashboard_receipts' => true, 'migration' => 'id', 'compress_encrypted' => true,
+    ],
+]);
+$app->register(\IdQueue\ServiceProvider::class);
+$q = app('queue')->connection('history');
+$jobs = app(JobRepository::class);
+$tags = app(TagRepository::class);
+$r = app('redis')->connection('horizon');
+verify($jobs instanceof DashboardRepository && \IdQueue\Compatibility\Framework::isCluster($r) === $cluster, 'Unexpected dashboard repository');
+$tags->monitor('history:probe');
+$probe = new HistoryProbe;
+
+// The dashboard hash may have expired by reservation or completion. Both
+// fallback paths should use the same codec settings as the initial write.
+$parent = $q->push($probe);
+$r->del($parent);
+$job = $q->pop();
+verify(str_starts_with($r->hget($parent, 'payload'), "IQ\x02"), 'Lost encrypted compression on reserve');
+$r->del($parent);
+$job->fail(new RuntimeException('first failure'));
+verify(str_starts_with($r->hget($parent, 'payload'), "IQ\x02"), 'Lost encrypted compression on failure');
+$failed = $jobs->findFailed($parent);
+$body = json_decode($failed->payload, true, flags: JSON_THROW_ON_ERROR);
+verify(app(Encrypter::class)->decrypt($body['data']['command']) === serialize($probe), 'Unreadable restored command');
+
+// Horizon creates the link after publishing. Both completion orders must
+// produce the same history, and repeating a link must not reset its status.
+$expected = [];
+foreach ([false, true] as $failedChild) {
+    foreach ([false, true] as $finishFirst) {
+        $child = (string) Str::uuid();
+        $json = json_encode(array_replace($body, [
+            'id' => $child, 'uuid' => $child, 'retry_of' => $parent, 'attempts' => 0,
+        ]), JSON_THROW_ON_ERROR);
+        $q->pushRaw($json);
+        if (! $finishFirst) {
+            $jobs->storeRetryReference($parent, $child);
+            verify(history($jobs, $parent)[$child] === 'pending', 'Initial reference lost');
+        }
+        $job = $q->pop();
+        $failedChild ? $job->fail(new RuntimeException('retry failed')) : $job->fire();
+        $jobs->storeRetryReference($parent, $child);
+        $jobs->storeRetryReference($parent, $child);
+        $expected[$child] = $failedChild ? 'failed' : 'completed';
+        verify(history($jobs, $parent) === $expected, 'Retry order changed parent status');
+    }
+}
+
+// A Laravel queue:retry of the original UUID can race old release and
+// migration notifications. Neither a late ID nor a late JSON event may
+// overwrite the new job, including after its dashboard hash was rebuilt.
+$stale = new JobPayload($failed->payload);
+$stale->set(['attempts' => 9, 'pushedAt' => '1']);
+$compact = new DashboardPayload($stale, 'history', 'orders');
+$q->pushRaw(json_encode(array_replace($body, ['attempts' => 0]), JSON_THROW_ON_ERROR));
+verify(! in_array($parent, $tags->jobs('failed:history:probe'), true), 'Stale failed tag after queue:retry');
+$r->del($parent);
+$current = $q->pop();
+$before = $r->hget($parent, 'payload');
+$jobs->migrated('history', 'orders', collect([$compact, $stale, $compact]));
+$jobs->released('history', 'orders', $compact, 10);
+$jobs->reserved('history', 'orders', $stale);
+$jobs->failed(new RuntimeException('late failure'), 'history', 'orders', $compact);
+$jobs->completed($stale);
+$jobs->remember('history', 'orders', $stale);
+$jobs->failed(new RuntimeException('late JSON failure'), 'history', 'orders', $stale);
+$record = $jobs->getJobs([$parent])->sole();
+verify($record->status === 'reserved', 'Late event displaced newer reservation');
+verify($r->hget($parent, 'payload') === $before, 'Late event replaced compact payload');
+verify(json_decode($record->payload, true)['attempts'] === 1, 'Late event replaced new attempts');
+$current->fire();
+verify($jobs->getJobs([$parent])->sole()->status === 'completed', 'Stale attempt prevented completion');
+verify($jobs->findFailed($parent) === null, 'Stale failure appeared as retryable');
+
+$r->del($parent);
+$jobs->storeRetryReference($parent, (string) Str::uuid());
+verify(! $r->exists($parent), 'Late retry recreated an expired parent without TTL');
+echo "PASS $client ".($cluster ? 'cluster' : 'standalone')." $checks dashboard history checks\n";
