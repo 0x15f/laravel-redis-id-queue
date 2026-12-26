@@ -79,7 +79,7 @@ $app['events']->listen(JobPending::class, function (JobPending $event) use (&$fr
     }
 });
 
-config(['queue.connections.sparse-copy' => ['sparse_attempts' => true] + config('queue.connections.copy')]);
+config(['queue.connections.sparse-copy' => ['sparse_attempts' => true, 'notify' => false] + config('queue.connections.copy')]);
 foreach (['off', 'copy', 'changed', 'missing', 'wrongtype', 'separate', 'large', 'sparse'] as $mode) {
     $queue = app('queue')->connection($mode === 'sparse' ? 'sparse-copy' : 'copy');
     config(['id-queue.reuse_pending' => $mode !== 'off', 'horizon.use' => $mode === 'separate' ? 'another' : 'default']);
@@ -87,6 +87,7 @@ foreach (['off', 'copy', 'changed', 'missing', 'wrongtype', 'separate', 'large',
     $id = $queue->push($probe);
     $member = $redis->lindex($key, 0);
     check((bool) $redis->hexists("$key:attempts", $member) === ($mode !== 'sparse'), 'Unexpected initial counter');
+    check((int) $redis->llen("$key:notify") === (int) ($mode !== 'sparse'), 'Unexpected pending-copy wake-up');
     check($queue->size() === 1 && $redis->hget("$key:bodies", $member) === $frame, 'Wrong queued frame for '.$mode);
     check($redis->hget("$key:mirror", $member) === $frame, 'Wrong mirrored frame');
     $dashboard->del($id);

@@ -53,7 +53,7 @@ function body(string $id): string
 function consume(int $worker): void
 {
     $redis = connectRedis();
-    $store = new Store($redis, BASE);
+    $store = new Store($redis, BASE, notify: NOTIFY_WORKERS);
     $redis->incr('ready');
     waitUntil(fn () => $redis->exists('start'));
 
@@ -89,6 +89,7 @@ function consume(int $worker): void
 ensure(getenv('REDIS_PORT') === '16384' && getenv('BENCH_DISPOSABLE_REDIS_PORT') === '16384',
     'SCRIPT FLUSH requires explicit consent to use disposable Redis 127.0.0.1:16384');
 ensure(isset($argv[1]) && is_file($argv[1].'/vendor/autoload.php') && chdir($argv[1]), 'Pass the Horizon checkout');
+define('NOTIFY_WORKERS', ! in_array('--polling', $argv, true));
 $loader = require 'vendor/autoload.php';
 $loader->addPsr4('IdQueue\\', __DIR__.'/../src/');
 foreach (['REDIS_PREFIX' => 'concurrent:'.bin2hex(random_bytes(12)).':', 'REDIS_CLIENT' => 'phpredis',
@@ -109,7 +110,7 @@ for ($worker = 1; $worker <= WORKERS; $worker++) {
 }
 
 $redis = connectRedis();
-$store = new Store($redis, BASE);
+$store = new Store($redis, BASE, notify: NOTIFY_WORKERS);
 waitUntil(fn () => (int) $redis->get('ready') === WORKERS);
 $store->push('probe', 'bytes', 0, null);
 ensure($store->reserve('stale', 1) === ['probe', 'bytes', 0], 'Warm reserve failed');
@@ -124,6 +125,7 @@ echo "SCRIPT FLUSH recovery and stale lease checks passed\n";
 for ($i = 1; $i <= JOBS; $i++) {
     $store->push((string) $i, body((string) $i), 0, null);
 }
+ensure((int) $redis->llen(BASE.':notify') === (NOTIFY_WORKERS ? JOBS : 0), 'Wrong signal count before consumption');
 $redis->set('start', '1');
 $passed = true;
 foreach ($children as $pid) {

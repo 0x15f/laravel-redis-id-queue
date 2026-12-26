@@ -59,6 +59,7 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
     config(["queue.connections.$driver" => [
         'driver' => $driver, 'queue' => $driver, 'codec' => 'zstd', 'compress_encrypted' => true,
         'sparse_attempts' => $phase === 'sparse', 'connection' => 'default',
+        'notify' => $phase === 'dense' || $phase === 'drain',
     ]]);
     $queue = app('queue')->connection($driver);
     $base = $queue->getQueue(null);
@@ -69,6 +70,7 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         $queue->push(new CounterProbe($body));
         $queue->later(0, new CounterProbe($body));
         verify((int) $redis->hlen("$base:attempts") === ($phase === 'dense' ? 2 : 0), 'Initial counters');
+        verify((int) $redis->llen("$base:notify") === (int) ($phase === 'dense'), 'Initial wake-ups');
     } elseif ($phase === 'release') {
         $job = $queue->pop();
         verify($job->attempts() === 1, 'First attempt');
@@ -86,7 +88,7 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
             }
         }
         verify(CounterProbe::$received === [$body, $body] && $queue->size() === 0, 'Delivery mismatch');
-        foreach ([':attempts', ':bodies', ':leases', ':quarantine'] as $suffix) {
+        foreach ([':attempts', ':bodies', ':leases', ':quarantine', ':notify'] as $suffix) {
             verify(! $redis->exists($base.$suffix), 'Unexpected queue residue');
         }
     }

@@ -129,6 +129,8 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
     rejects(fn () => $deploy('typo'), 'Unknown migration mode accepted');
     rejects(fn () => $deploy('id', ['block_for' => 1]), 'Blocking dual reader accepted');
     rejects(fn () => $deploy('legacy', ['block_for' => 0]), 'Indefinite dual blocking accepted');
+    rejects(fn () => $deploy('off', ['block_for' => 5, 'notify' => false]), 'Blocking without wake-ups accepted');
+    rejects(fn () => $deploy('off', ['notify' => 'false']), 'Accepted non-boolean notify setting');
 
     // Original producers and old workers know nothing about ID storage.
     config(["queue.connections.$name" => ['driver' => 'redis'] + $base]);
@@ -147,7 +149,7 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
 
     // Readers deploy first. Writes must still work for unaware stock workers.
     $originalManager = app('queue');
-    [$legacyManager, $legacy] = $deploy('legacy');
+    [$legacyManager, $legacy] = $deploy('legacy', ['notify' => false]);
     $key = $legacy->getQueue(null);
     $state = $legacy->diagnostics();
     check($state['legacy'] === ['ready' => 2, 'delayed' => 1, 'reserved' => 1]
@@ -182,15 +184,18 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
     $job->release(10);
     check($stock->delayedSize() === 2 && $legacy->delayedSize() === 2, 'Release moved JSON to wrong backend');
     $legacy->push(new MigrationProbe('old-worker'));
+    check((int) $redis->llen("$jsonKey:notify") === 1, 'Polling option suppressed a legacy wake-up');
     check($stock->pendingSize() === 1 && ! $redis->hlen("$key:bodies"), 'Legacy producer wrote ID payloads');
     $stock->pop()->fire();
     $legacy->bulk([new MigrationProbe('batch-a'), new MigrationProbe('batch-b')]);
     check($stock->pendingSize() === 2, 'Legacy bulk was not JSON');
 
     // Switch only the write target. Existing JSON and new ID jobs must both progress.
-    [, $id] = $deploy('id');
+    [, $id] = $deploy('id', ['notify' => false]);
     $id->push(new MigrationProbe('id-a'));
     $id->push(new MigrationProbe('id-b'));
+    check(! $redis->exists("$key:notify") && (int) $redis->llen("$jsonKey:notify") === 2,
+        'ID queue changed legacy wake-up policy');
     check($redis->hlen("$key:bodies") === 2 && $stock->pendingSize() === 2, 'Wrong backend after switchover');
     check($id->size() === 7 && $id->pendingSize() === 4 && $id->readyNow() === 4, 'Mixed counts do not include both formats');
     check($id->pendingJobs()->count() === 4 && $id->totalSize() === 7, 'Mixed inspections or aggregate count failed');

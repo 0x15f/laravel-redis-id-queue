@@ -85,7 +85,14 @@ foreach ($client === 'predis' ? [true, false] : [true] as $exceptions) {
         $redis->hdel("$base:attempts", 'orphan');
 
         $plain = new Store($redis, $base);
+        // A polling worker still drains tokens from older producers. A bad
+        // list type must fail before a push, migration or reservation writes.
+        $polling = new Store($redis, $base, notify: false);
+        $breakKey(':notify', fn () => $polling->push('bad', 'ready', 0, null));
+        verify($polling->counts() === [0, 0, 0] && ! $redis->exists("$base:bodies")
+            && ! $redis->exists("$base:attempts"), 'Partial polling push');
         $plain->push('no-mirror', 'ready', 0, null);
+        $breakKey(':notify', fn () => $polling->reserve('bad', 100));
         $breakKey(':attempts', fn () => $plain->poll('bad', 100, 0, 10, false));
         verify($plain->counts() === [1, 0, 0] && (int) $redis->llen("$base:notify") === 1
             && $plain->reserve('owner', 100) === ['no-mirror', 'ready', 0]
@@ -118,6 +125,10 @@ foreach ($client === 'predis' ? [true, false] : [true] as $exceptions) {
         $reserved();
 
         $store->push('b', 'other', 0, 10);
+        $breakKey(':notify', fn () => $polling->migrate(10, 10, false));
+        $breakKey(':notify', fn () => $polling->poll('bad', 60, 10, 10, false, true));
+        verify($store->counts() === [0, 1, 1] && $redis->hget("$base:leases", 'a') === 'lease'
+            && ! $redis->exists("$base:notify"), 'Partial polling migration');
         foreach (['', ':notify', ':reserved', ':leases', ':attempts'] as $suffix) {
             $breakKey($suffix, fn () => $store->migrate(10, 10));
             verify($store->counts() === [0, 1, 1] && $redis->hget("$base:leases", 'a') === 'lease'

@@ -32,6 +32,13 @@ DELIVERY = {
     '1be184a': HISTORY['default'],
     'delivery': '14c941af26d60e3f1b663b8197393a0611d5c723db385c36371a4fa96f8023ff',
 }
+NOTIFICATIONS = {
+    'v0.3.0': SOURCES['v0.3.0'],
+    '1be184a': DELIVERY['1be184a'],
+    '372a675': DELIVERY['delivery'],
+    'default': '66bae169e3a0338e691db135e2c8ecc54856b2119da591cc050b067f8e28a2f1',
+}
+NOTIFICATIONS['quiet'] = NOTIFICATIONS['default']
 HISTORY_CASES = [
     ('catalog', 256, 150, False),
     ('catalog', 4096, 100, False),
@@ -43,9 +50,14 @@ KEY = 'bench:queue:idq:{default}'
 
 def plan(args):
     versions = (*HISTORY, 'trimmed') if args.history else VERSIONS
-    cases = HISTORY_CASES if args.history or args.delivery else [(*case, False) for case in CASES]
-    orders = list(permutations(DELIVERY)) if args.delivery else [
-        [versions[(pos + i) % 4] for pos in (0, 1, 3, 2)] for i in range(4)]
+    cases = HISTORY_CASES if args.sources is not SOURCES else [(*case, False) for case in CASES]
+    if args.notifications:
+        versions = tuple(NOTIFICATIONS)
+        orders = [[versions[(pos + i) % 5] for pos in (0, 1, 4, 2, 3)] for i in range(5)]
+    elif args.delivery:
+        orders = list(permutations(DELIVERY))
+    else:
+        orders = [[versions[(pos + i) % 4] for pos in (0, 1, 3, 2)] for i in range(4)]
     for client in ('phpredis', 'predis'):
         for kind, size, count, monitored in cases:
             for encrypted in (False, True):
@@ -62,6 +74,11 @@ def prepare(source, target, version, sources):
                    cwd=script.parent, check=True)
     if sources is not SOURCES:
         php = script.read_text().replace("|| $codec !== 'zstd' || $monitored", "|| $codec !== 'zstd'")
+        if sources is NOTIFICATIONS and version == 'default':
+            hook = "'compress_encrypted' => true,"
+            if php.count(hook) != 1:
+                raise ValueError('Expected one queue configuration')
+            php = php.replace(hook, hook + " 'notify' => getenv('BENCH_QUIET') !== '1',")
         php = php.replace("config(['id-queue.dashboard' => true]);",
                           "config(['id-queue.dashboard' => true, 'id-queue.dashboard_timestamps' => getenv('BENCH_TRIM') !== '1']);")
         for stage in ('queued', 'retained'):
@@ -88,9 +105,15 @@ def run(args):
     env.update(REDIS_PORT='16386', BENCH_DISPOSABLE_REDIS_PORT='16386', BENCH_REDIS_ID=args.run_id, BENCH_TAGS='0')
     root = args.horizon.resolve()
     with TemporaryDirectory() as tmp, args.raw.open('x') as out:
-        trees = zip(args.sources, (args.baseline, args.previous, performance.HERE.parent), strict=True)
+        if args.notifications:
+            trees = zip(tuple(args.sources)[:-1], (args.baseline, args.before_delivery, args.previous,
+                                                   performance.HERE.parent), strict=True)
+        else:
+            trees = zip(args.sources, (args.baseline, args.previous, performance.HERE.parent), strict=True)
         copies = {v: prepare(src, Path(tmp) / v, v, args.sources) for v, src in trees}
-        if args.history:
+        if args.notifications:
+            copies['quiet'] = copies['default']
+        elif args.history:
             copies['trimmed'] = copies['default']
         elif not args.delivery:
             copies['sparse'] = copies['dense']
@@ -98,7 +121,7 @@ def run(args):
             script, digest = copies[version]
             env.update(REDIS_CLIENT=client, BENCH_ENCRYPTED=str(int(encrypted)),
                        BENCH_SPARSE=str(int(version == 'sparse')), BENCH_TRIM=str(int(version == 'trimmed')),
-                       BENCH_TAGS=str(int(monitored)))
+                       BENCH_TAGS=str(int(monitored)), BENCH_QUIET=str(int(version == 'quiet')))
             cmd = ['php', '-d', 'memory_limit=512M', '-d', 'opcache.enable_cli=0',
                    '-d', f'auto_prepend_file={root}/vendor/autoload.php', script, root,
                    '16386', 'zstd', kind, str(size), str(count), str(repeat)]
@@ -112,12 +135,15 @@ def run(args):
             print(client, kind, size, count, encrypted, repeat, version, flush=True)
 
 
-def compare_history(medians, delivery):
+def compare_history(medians, args):
     """Give each measured case equal weight, independent of batch size."""
     columns = ('jobs_s', 'php_us', 'redis_us', 'php_extra_B', 'resp_B', 'queued_B', 'retained_B', 'record_B')
     print('Reference target cases faster', *columns)
-    comparisons = [('v0.3.0', 'delivery'), ('1be184a', 'delivery')] if delivery else [
+    comparisons = [('v0.3.0', 'delivery'), ('1be184a', 'delivery')] if args.delivery else [
         ('v0.3.0', 'trimmed'), ('9d94d09', 'trimmed'), ('default', 'trimmed'), ('9d94d09', 'default')]
+    if args.notifications:
+        comparisons = [(ref, target) for ref in ('v0.3.0', '1be184a', '372a675')
+                       for target in ('default', 'quiet')] + [('default', 'quiet')]
     for reference, target in comparisons:
         changes = defaultdict(list)
         for key, metrics in medians.items():
@@ -150,9 +176,14 @@ def summarize(args):
                 raise ValueError(f'Unexpected sample {case}')
             metrics = performance.measure(row)
             data = {k: metrics[k] for k in ('jobs_s', 'php_us', 'redis_us', 'php_extra_B', 'resp_B', 'full_cpu_us')}
-            if args.history or args.delivery:
+            if args.sources is not SOURCES:
                 data.update(monitored=int(monitored), record_B=retained[1]['record']/n)
-            if args.delivery:
+            if args.notifications:
+                tokens = queued[1].get(KEY + ':notify', 0)
+                if (tokens == 0) != (version == 'quiet'):
+                    raise ValueError('Unexpected notification list')
+                data.update(notify_B=tokens/n)
+            if args.delivery or args.notifications:
                 data.update({k: metrics[k] for k in ('enqueue_B', 'drain_B', 'read_B', 'read_php_us', 'read_extra_B')})
             data.update(queued_B=queued[2]/n, attempts_B=attempts/n, retained_B=retained[2]/n,
                         queue_only_B=sum(v for k, v in queued[1].items() if k.startswith(KEY))/n,
@@ -163,13 +194,13 @@ def summarize(args):
         writer = csv.writer(out, lineterminator='\n')
         writer.writerow([*fields[:5], 'version', *data])
         for key, samples in groups.items():
-            if len(samples) != (6 if args.delivery else 4):
+            if len(samples) != (6 if args.delivery else 5 if args.notifications else 4):
                 raise ValueError('Unexpected number of samples for case')
             medians[key] = {k: round(median(s[k] for s in samples), 4) for k in data}
             writer.writerow([*key, *medians[key].values()])
     print(sum(k[3] * len(g) for k, g in groups.items()), 'verified jobs')
-    if args.history or args.delivery:
-        compare_history(medians, args.delivery)
+    if args.sources is not SOURCES:
+        compare_history(medians, args)
 
 
 if __name__ == '__main__':
@@ -179,17 +210,21 @@ if __name__ == '__main__':
     parser.add_argument('--horizon', type=Path)
     parser.add_argument('--baseline', type=Path)
     parser.add_argument('--previous', type=Path)
+    parser.add_argument('--before-delivery', type=Path)
     parser.add_argument('--run-id', help='Run ID from the private socket of your disposable instance')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--history', action='store_true', help='Measure raw Horizon timestamps against 9d94d09')
     mode.add_argument('--tag-retest', action='store_true', help='Repeat monitored cases with three times as many jobs')
     mode.add_argument('--delivery', action='store_true', help='Measure default settings against 1be184a in all six orders')
+    mode.add_argument('--notifications', action='store_true', help='Compare nonblocking and default workers')
     args = parser.parse_args()
     if args.tag_retest:
         args.history = True
         HISTORY_CASES = [('catalog', 4096, 375, True)]
-    args.sources = DELIVERY if args.delivery else HISTORY if args.history else SOURCES
+    args.sources = NOTIFICATIONS if args.notifications else DELIVERY if args.delivery else HISTORY if args.history else SOURCES
     if args.horizon:
+        if args.notifications and not args.before_delivery:
+            parser.error('Provide 1be184a with --before-delivery')
         if not all((args.baseline, args.previous, args.run_id)):
             parser.error('Provide both source trees and the disposable run ID')
         run(args)

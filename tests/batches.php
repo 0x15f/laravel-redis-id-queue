@@ -14,9 +14,11 @@ function checkMigrationChunks(Connection $redis): void
         }
     };
     $base = Store::key('batch-'.bin2hex(random_bytes(8)));
-    $store = new Store($redis, $base);
+    $default = new Store($redis, $base);
+    $polling = new Store($redis, $base, notify: false);
     try {
-        foreach ([true, false] as $withBodies) {
+        foreach ([[true, true], [true, false], [false, true], [false, false]] as [$notify, $withBodies]) {
+            $store = $notify ? $default : $polling;
             $expected = $history = [];
             // More than two chunks from each source, with ties at the limit.
             foreach (['expired', 'delayed'] as $kind) {
@@ -43,10 +45,11 @@ function checkMigrationChunks(Connection $redis): void
             $assert($store->migrate(10, 205, $withBodies) === $history, 'Wrong attempts or migration events');
             $assert($store->counts() === [411, 2, 2], 'Limit or future score ignored');
             $assert($redis->lrange($base, 0, -1) === ['ahead', ...$expected], 'Chunk crossed the FIFO boundary');
-            $assert((int) $redis->llen("$base:notify") === 411, 'Lost wake-up tokens');
+            $assert((int) $redis->llen("$base:notify") === ($notify ? 411 : 0), 'Wrong chunk wake-up count');
             $assert((int) $redis->hlen("$base:leases") === 2, 'Leaked or prematurely removed leases');
             $assert(! $store->ack('expired-100', 'token-expired-100'), 'Old worker acknowledged a moved job');
             $assert($store->migrate(10, 205, false) === [] && $store->counts() === [413, 1, 1], 'Wrong second move');
+            $assert((int) $redis->llen("$base:notify") === ($notify ? 413 : 0), 'Wrong single-item wake-up count');
             $assert($store->ack('expired-206', 'token-expired-206'), 'Future lease invalidated');
 
             for ($i = 0; $i < 100; $i++) {
@@ -63,9 +66,10 @@ function checkMigrationChunks(Connection $redis): void
             $redis->del("$base:quarantine");
             $assert($store->reserve('live', 50)[0] === 'delayed-100', 'Missing body displaced the next job');
             $assert($store->clear() === 313, 'Unexpected cleanup count');
+            $assert(! $redis->exists("$base:notify"), 'Clear left wake-up tokens');
         }
     } finally {
-        $store->clear();
+        $default->clear();
         $redis->del("$base:quarantine");
     }
     echo "PASS migration order, attempts, missing bodies, notifications and leases across chunks\n";

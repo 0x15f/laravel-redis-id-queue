@@ -75,12 +75,15 @@ config([
     'app.key' => 'base64:'.base64_encode(random_bytes(32)),
     'queue.connections.preflight' => [
         'driver' => 'redis-id', 'connection' => 'default', 'queue' => 'preflight',
+        'notify' => false,
         'codec' => 'zstd', 'pack_encrypted' => true, 'compress_encrypted' => false, 'lazy_events' => true,
     ],
 ]);
 $kernel = app(\Illuminate\Contracts\Console\Kernel::class);
 verify($kernel->call('id-queue:check', ['connection' => 'preflight']) === 0, 'Failed reader preflight');
 $checked = json_decode($kernel->output(), true, flags: JSON_THROW_ON_ERROR);
+verify($checked['notify'] === false && array_key_exists('block_for', $checked) && $checked['block_for'] === null,
+    'Incorrect worker notification policy');
 verify($checked['readable_frame_versions'] === [1, 2, 3] && $checked['pack_encrypted']
     && ! $checked['lazy_events'] && $checked['packable_envelope'] && ! $checked['compress_encrypted'], 'Unexpected packing capabilities');
 

@@ -7,6 +7,7 @@ namespace IdQueue;
 use Illuminate\Redis\Connections\Connection;
 use InvalidArgumentException;
 use LengthException;
+use LogicException;
 use RuntimeException;
 use UnexpectedValueException;
 
@@ -22,6 +23,7 @@ final class Store
         private string $base,
         private bool $mirrorBodies = false,
         private bool $sparseAttempts = false,
+        private bool $notify = true,
     ) {
     }
 
@@ -56,6 +58,7 @@ LUA, 4, $this->base.':leases', $this->base.':reserved', $this->base.':delayed',
 
     private const PUSH = <<<'LUA'
 local body = ARGV[2]
+local flags = tonumber(ARGV[5]) -- bit 0: mirror, bit 1: omit wake-up
 if KEYS[6] then
     -- A listener may have removed or replaced the pending record. The
     -- response -1 is reserved for a miss BEFORE any mutation in this script.
@@ -73,13 +76,13 @@ else
 end
 if redis.call('hexists', KEYS[2], ARGV[1]) == 1 or redis.call('hexists', KEYS[5], ARGV[1]) == 1 then return 0 end
 if redis.call('hsetnx', KEYS[1], ARGV[1], body) == 0 then return 0 end
-if ARGV[5] == '1' then redis.call('hset', KEYS[5], ARGV[1], body) end
+if flags % 2 == 1 then redis.call('hset', KEYS[5], ARGV[1], body) end
 -- HINCRBY creates a missing counter on first reservation. Keep the
 -- HEXISTS collision and type check above even when omitting a zero.
 if ARGV[3] ~= '' then redis.call('hset', KEYS[2], ARGV[1], ARGV[3]) end
 if ARGV[4] == '' then
     redis.call('rpush', KEYS[3], ARGV[1])
-    redis.call('rpush', KEYS[4], 1)
+    if flags < 2 then redis.call('rpush', KEYS[4], 1) end
 else
     redis.call('zadd', KEYS[3], ARGV[4], ARGV[1])
 end
@@ -92,14 +95,15 @@ LUA;
             $availableAt === null ? $this->base : $this->base.':delayed', $this->base.':notify',
             $this->base.':mirror'];
         $initial = $this->sparseAttempts && $attempts === 0 ? '' : $attempts;
+        $flags = (int) $this->mirrorBodies | ($this->notify ? 0 : 2);
         $added = -1;
         if ($source !== null) {
             $added = PendingFrame::push($this->redis, self::PUSH, $keys, $source, [
-                $id, sha1($body), $initial, (string) $availableAt, (int) $this->mirrorBodies, strlen($body),
+                $id, sha1($body), $initial, (string) $availableAt, $flags, strlen($body),
             ]);
         }
         if ($added === -1) {
-            array_push($keys, $id, $body, $initial, (string) $availableAt, (int) $this->mirrorBodies);
+            array_push($keys, $id, $body, $initial, (string) $availableAt, $flags);
             $added = Script::runArgs($this->redis, self::PUSH, 5, $keys);
         }
 
@@ -111,14 +115,15 @@ LUA;
     // A nil Lua result means nothing was due. An empty table means jobs
     // moved without payloads. A plain worker can still reserve immediately.
     private const MIGRATE = <<<'LUA'
-local function migrate(delayed, now, limit, withBodies)
+local function migrate(delayed, now, limit, mode)
     -- Idle and immediate polls need no migration tables or destination checks.
     local scheduled = redis.call('zrangebyscore', delayed, '-inf', now, 'limit', 0, limit)
     local expired = redis.call('zrangebyscore', KEYS[4], '-inf', now, 'limit', 0, limit)
     if #scheduled == 0 and #expired == 0 then return nil end
     local ready, bodies, attempts, reserved, leases, notify, mirror = unpack(KEYS, 1, 7)
     local sources, due = {delayed, reserved}, {scheduled, expired}
-    local moved, signals = {}, {}
+    local withBodies = mode % 4 == 1
+    local moved, signals = {}, mode < 4 and {}
     -- Preflight both destinations before moving the first item in either batch.
     local ahead = redis.call('llen', ready)
     redis.call('llen', notify)
@@ -160,9 +165,11 @@ local function migrate(delayed, now, limit, withBodies)
             redis.call('rpush', ready, ids[1])
             redis.call('zrem', sources[i], ids[1])
             if i == 2 then redis.call('hdel', leases, ids[1]) end
-            redis.call('rpush', notify, 1)
+            if signals then redis.call('rpush', notify, 1) end
         elseif count > 1 then
-            for j = #signals + 1, math.min(count, 100) do signals[j] = 1 end
+            if signals then
+                for j = #signals + 1, math.min(count, 100) do signals[j] = 1 end
+            end
             for start = 1, count, 100 do
                 local last = math.min(start + 99, count)
                 redis.call('rpush', ready, unpack(ids, start, last))
@@ -175,7 +182,7 @@ local function migrate(delayed, now, limit, withBodies)
                     redis.call('zrem', sources[i], unpack(ids, start, last))
                 end
                 if i == 2 then redis.call('hdel', leases, unpack(ids, start, last)) end
-                redis.call('rpush', notify, unpack(signals, 1, last - start + 1))
+                if signals then redis.call('rpush', notify, unpack(signals, 1, last - start + 1)) end
             end
         end
     end
@@ -183,12 +190,13 @@ local function migrate(delayed, now, limit, withBodies)
 end
 LUA;
 
-    private const RESERVE = <<<'LUA'
+    private const TAKE = <<<'LUA'
 local id = redis.call('lindex', KEYS[1], 0)
 if not id then return nil end
-local notified = redis.call('llen', KEYS[6])
+-- Even polling workers must consume any older producer's wake-ups.
+local notified = empty and quiet and 0 or redis.call('llen', KEYS[6])
 if not KEYS[9] then redis.call('zcard', KEYS[4]) end
-redis.call('hlen', KEYS[5])
+if not empty then redis.call('hlen', KEYS[5]) end
 local body = redis.call('hget', KEYS[2], id)
 -- HINCRBY validates attempts before the first write on the common path.
 -- Mirror repair or quarantine can write earlier and still need preflight.
@@ -217,17 +225,31 @@ else
     result = {id}
 end
 redis.call('lpop', KEYS[1])
-if notified > redis.call('llen', KEYS[1]) then
+if notified > 0 and notified > redis.call('llen', KEYS[1]) then
     redis.call('lpop', KEYS[6])
 end
 return result
 LUA;
 
+    private const RESERVE = "local empty, quiet = false, false\n".self::TAKE;
+
     private const POLL = self::MIGRATE."\n".<<<'LUA'
-local moved, first = migrate(KEYS[9], ARGV[4], ARGV[5], ARGV[6] == '1')
-if moved and ARGV[6] ~= '2' then return {first and 1 or 0, moved} end
+local mode = tonumber(ARGV[6])
+local quiet = mode >= 4
+-- Only a definite zero proves these keys are absent throughout this script.
+-- Existing metadata, wrong types or an ACL denial take the full path.
+local empty
+if quiet then
+    empty = redis.pcall('exists', KEYS[9], KEYS[4], KEYS[5], KEYS[6]) == 0
+else
+    empty = redis.pcall('exists', KEYS[9], KEYS[4], KEYS[5]) == 0
+end
+if not empty then
+    local moved, first = migrate(KEYS[9], ARGV[4], ARGV[5], mode)
+    if moved and mode % 4 ~= 2 then return {first and 1 or 0, moved} end
+end
 LUA
-        ."\n".self::RESERVE;
+        ."\n".self::TAKE;
 
     /**
      * A migration must reach Horizon before this worker reserves a job.
@@ -242,8 +264,8 @@ LUA
         }
 
         // 0 reports the migration alone, 1 includes Horizon bodies,
-        // 2 continues straight to the reservation in the same script.
-        $mode = $withBodies ? 1 : ($optimizeMigration ? 2 : 0);
+        // 2 continues straight to the reservation. Bit 2 suppresses wake-ups.
+        $mode = ($withBodies ? 1 : ($optimizeMigration ? 2 : 0)) | ($this->notify ? 0 : 4);
         $item = $this->run(self::POLL, 9, $this->base, $this->base.':bodies', $this->base.':attempts',
             $this->base.':reserved', $this->base.':leases', $this->base.':notify',
             $this->base.':mirror', $this->base.':quarantine', $this->base.':delayed',
@@ -409,11 +431,12 @@ LUA, 3, $this->base.':leases', $this->base.':reserved', $this->base.':delayed',
             throw new InvalidArgumentException('Migration batch size must be positive.');
         }
 
-        $script = self::MIGRATE."\nreturn migrate(KEYS[8], ARGV[1], ARGV[2], ARGV[3] == '1') or {}";
+        $script = self::MIGRATE."\nreturn migrate(KEYS[8], ARGV[1], ARGV[2], tonumber(ARGV[3])) or {}";
+        $mode = (int) $withBodies | ($this->notify ? 0 : 4);
 
         return $this->run($script, 8, $this->base, $this->base.':bodies', $this->base.':attempts',
             $this->base.':reserved', $this->base.':leases', $this->base.':notify',
-            $this->base.':mirror', $this->base.':delayed', $now, $limit, (int) $withBodies);
+            $this->base.':mirror', $this->base.':delayed', $now, $limit, $mode);
     }
 
     /** @return array{int, int, int} Pending, delayed and reserved. */
@@ -465,6 +488,10 @@ LUA, 3, $this->base, $this->base.':bodies', $this->base.':mirror');
 
     public function block(int $seconds): bool
     {
+        if (! $this->notify) {
+            throw new LogicException('Cannot block on an ID queue with notifications disabled.');
+        }
+
         return (bool) $this->redis->blpop([$this->base.':notify'], $seconds);
     }
 }

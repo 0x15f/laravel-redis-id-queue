@@ -25,7 +25,7 @@ $base = [
     'redis' => ['driver' => 'redis', 'queue' => '{orders}', 'connection' => 'jobs',
         'after_commit' => true, 'retry_after' => 180, 'block_for' => 5, 'migration_batch_size' => -1],
     'second' => ['driver' => 'redis', 'codec' => 'lz4', 'compress_encrypted' => false, 'pack_encrypted' => false,
-        'sparse_attempts' => false, 'lazy_events' => false, 'block_for' => 0],
+        'sparse_attempts' => false, 'lazy_events' => false, 'block_for' => 0, 'notify' => true],
     'external' => ['driver' => 'sqs'],
     'fallback' => ['driver' => 'failover', 'connections' => ['redis', 'external']],
 ];
@@ -42,6 +42,11 @@ function applyToQueues(array $changes, bool $horizon = true): Repository
 }
 
 check(applyToQueues([])->get('queue.connections') === $base, 'Installation modified existing queues');
+$polling = applyToQueues(['mode' => 'id', 'notify' => false]);
+check($polling->get('queue.connections.redis.notify') === false && $polling->get('queue.connections.second.notify') === true,
+    'Notification setting ignored connection override');
+Rollout::apply($polling, $manager, true);
+check($polling->get('queue.connections.redis.notify') === false, 'Cached boot lost polling setting');
 foreach (['legacy' => 'read', 'id' => true, 'only' => true] as $mode => $dashboard) {
     foreach ([false, true] as $horizon) {
         $config = applyToQueues(['mode' => $mode, 'compress_encrypted' => true, 'pack_encrypted' => true,
@@ -57,6 +62,7 @@ foreach (['legacy' => 'read', 'id' => true, 'only' => true] as $mode => $dashboa
         check($first['sparse_attempts'] && ! $second['sparse_attempts'], 'Sparse attempts override');
         check($first['pack_encrypted'] && ! $second['pack_encrypted'], 'Packed command override');
         check($first['block_for'] === ($mode === 'only' ? 5 : null), 'Blocking policy');
+        check($first['notify'] === true, 'Wake-ups must be enabled by default');
         check($first['migration'] === ($mode === 'only' ? 'off' : $mode), 'Migration mode');
         check(! $second['compress_encrypted'] && $second['codec'] === 'lz4' && $second['block_for'] === null, 'Overrides');
         check($config->get('queue.connections.external') === $base['external'] &&

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure app and replica bytes for complete delayed Horizon jobs. Flushes an isolated Redis pair."""
+"""Measure app and replica bytes for complete Horizon jobs. Flushes an isolated Redis pair."""
 import argparse
 import csv
 import json
@@ -34,17 +34,23 @@ def plan():
                     yield kind, size, encrypted, i + 1, version
 
 
-def prepare(source, path, expected):
+def prepare(source, path, expected, immediate=False):
     script, digest = bench.snapshot(source, path)
     if digest != expected:
         raise ValueError('Unexpected source fingerprint')
     subprocess.run(['patch', '--batch', '-p0', '-i', bench.HERE / 'due.patch'], cwd=script.parent, check=True)
     shutil.copy(bench.HERE / 'replication.php', script.parent)
     php = script.read_text()
+    if immediate:
+        dispatch = '$inspect || $retry ? $queue->push($jobs[$i]) : $queue->later(0, $jobs[$i])'
+        if php.count(dispatch) != 1 or php.count("'MR1'") != 1:
+            raise ValueError('Unexpected delayed job fixture')
+        php = php.replace(dispatch, '$queue->push($jobs[$i])').replace("'MR1'", "'R1'")
     php = php.replace('$port !== 16419', '$port !== 16436')
     php = php.replace("config(['id-queue.dashboard' => true]);",
                       "config(['id-queue.dashboard' => true, 'id-queue.dashboard_timestamps' => getenv('BENCH_TRIM') !== '1']);")
     php = php.replace("'compress_encrypted' => true,", "'compress_encrypted' => true, "
+                      "'notify' => getenv('BENCH_QUIET') !== '1', "
                       "'pack_encrypted' => getenv('BENCH_PACK') === '1', "
                       "'sparse_attempts' => getenv('BENCH_SPARSE') === '1',")
     # Check both process IDs and replication topology before the harness clears any data.
@@ -57,6 +63,10 @@ def prepare(source, path, expected):
     """ + php[i:]
     script.write_text(php[:php.index('$meter = new RedisMeter(')] + """$links->start();
 $enqueue = $links->measure(fn () => $push($n));
+if (getenv('BENCH_IMMEDIATE') === '1' && ($redis->llen($key) !== $n
+    || $redis->llen($key.':notify') !== (getenv('BENCH_QUIET') === '1' ? 0 : $n))) {
+    throw new RuntimeException('Unexpected immediate job or notification count');
+}
 if ($redis->hlen($key.':attempts') !== (getenv('BENCH_SPARSE') === '1' ? 0 : $n)) {
     throw new RuntimeException('Unexpected initial attempt counts');
 }
@@ -81,14 +91,18 @@ def run(args):
     env = {k: v for k, v in os.environ.items() if not k.startswith(('REDIS_', 'ID_QUEUE_', 'BENCH_'))}
     env.update(REDIS_CLIENT='phpredis', REDIS_PORT='16436', BENCH_DISPOSABLE_REDIS_PORT='16436',
                BENCH_REDIS_ID=args.primary_id, BENCH_REPLICA_ID=args.replica_id, BENCH_DRIVER='horizon-id',
-               BENCH_RETRY='0', BENCH_BATCH='100', BENCH_TAGS='0')
+               BENCH_RETRY='0', BENCH_BATCH='100', BENCH_TAGS='0', BENCH_IMMEDIATE=str(int(args.immediate)))
     with TemporaryDirectory() as tmp, args.raw.open('x') as out:
-        sources = zip(REFERENCES, (args.release, args.prior, args.current), strict=True)
-        copies = {v: prepare(src, Path(tmp) / v, REFERENCES[v]) for v, src in sources}
+        versions = tuple(REFERENCES)[:-1] if args.notifications else REFERENCES
+        sources = zip(versions, (args.release, args.prior, args.current), strict=True)
+        copies = {v: prepare(src, Path(tmp) / v, REFERENCES[v], args.immediate) for v, src in sources}
+        if args.notifications:
+            copies['quiet'] = copies['default']
         copies[PACKED] = copies[next(reversed(REFERENCES))]
         for kind, size, encrypted, repeat, version in plan():
             script, digest = copies[version]
             env.update(BENCH_PACK=str(int(version == PACKED)), BENCH_ENCRYPTED=str(int(encrypted)),
+                       BENCH_QUIET=str(int(version in ('quiet', 'quiet-IQ3'))),
                        BENCH_TRIM=str(int(version in ('trimmed', 'trimmed-IQ3'))),
                        BENCH_SPARSE=str(int(version in ('sparse', 'sparse-IQ3'))))
             pin = [] if args.cpu is None else ['taskset', '-c', str(args.cpu)]
@@ -99,6 +113,8 @@ def run(args):
             if not output.startswith('{'):
                 raise RuntimeError(output[:800])
             row = json.loads(output)
+            if args.immediate:
+                row['immediate'] = True
             row.update(version=version, source_sha256=digest, cpu=args.cpu)
             print(json.dumps(row, separators=(',', ':')), file=out, flush=True)
             print(kind, size, encrypted, repeat, version, flush=True)
@@ -112,6 +128,7 @@ def summarize(args):
             version = row['version']
             source = REFERENCES[next(reversed(REFERENCES)) if version == PACKED else version]
             if (tuple(row[k] for k in fields) != case or row['n'] != JOBS or row['source_sha256'] != source
+                    or row.get('immediate', False) is not args.immediate
                     or row['compressed'] != (0 if row['size'] == 256 else JOBS) or row['codec'] != 'zstd'
                     or row['mode'] != 'horizon-id' or row['transport'] != 'phpredis'
                     or row['batch'] != JOBS or row['retry'] or row['monitored']):
@@ -153,6 +170,7 @@ if __name__ == '__main__':
     parser.add_argument('--current', type=Path)
     parser.add_argument('--primary-id')
     parser.add_argument('--replica-id')
+    parser.add_argument('--immediate', action='store_true', help='Dispatch ready jobs instead of later(0)')
     affinity = parser.add_mutually_exclusive_group()
     affinity.add_argument('--cpu', type=int, default=2)
     affinity.add_argument('--unpinned', dest='cpu', action='store_const', const=None)
@@ -161,7 +179,12 @@ if __name__ == '__main__':
     comparison.add_argument('--counters', action='store_true', help='Compare sparse attempts with v0.3.0 and c5ff423')
     comparison.add_argument('--history', action='store_true', help='Compare raw timestamps with v0.3.0 and 9d94d09')
     comparison.add_argument('--delivery', action='store_true', help='Compare default settings with v0.3.0 and 1be184a')
+    comparison.add_argument('--notifications', action='store_true', help='Compare wake-up lists with v0.3.0 and 372a675')
     args = parser.parse_args()
+    if args.notifications:
+        from counters import NOTIFICATIONS
+        REFERENCES = {v: NOTIFICATIONS[v] for v in ('v0.3.0', '372a675', 'default', 'quiet')}
+        PACKED = 'quiet-IQ3'
     if args.delivery:
         from counters import DELIVERY
         REFERENCES = DELIVERY

@@ -13,6 +13,7 @@ return [
     'reuse_pending' => env('ID_QUEUE_REUSE_PENDING', false),
     'mirror_bodies' => env('ID_QUEUE_MIRROR_BODIES', false),
     'sparse_attempts' => env('ID_QUEUE_SPARSE_ATTEMPTS', false),
+    'notify' => env('ID_QUEUE_NOTIFY', true),
     'dashboard_receipts' => env('ID_QUEUE_DASHBOARD_RECEIPTS', false),
     'dashboard_timestamps' => env('ID_QUEUE_DASHBOARD_TIMESTAMPS', true),
 

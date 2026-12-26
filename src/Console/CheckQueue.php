@@ -68,6 +68,8 @@ final class CheckQueue extends Command
             'pack_encrypted' => $config['pack_encrypted'] ?? false,
             'compress_encrypted' => $config['compress_encrypted'] ?? false,
             'retry_after' => $config['retry_after'] ?? 90,
+            'notify' => $config['notify'] ?? true,
+            'block_for' => $config['block_for'] ?? null,
             'codecs' => array_values($codecs),
         ] + $state, JSON_THROW_ON_ERROR));
 

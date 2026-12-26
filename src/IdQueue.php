@@ -32,6 +32,13 @@ final class IdQueue extends RedisQueue
 
     public function setConfig(array $config)
     {
+        if (! is_bool($config['notify'] ?? true)) {
+            throw new \InvalidArgumentException('notify must be a boolean.');
+        }
+        if (($config['notify'] ?? true) === false && $this->blockFor !== null) {
+            throw new \InvalidArgumentException('Disabling ID queue notifications requires block_for to be null.');
+        }
+
         parent::setConfig($config);
         $this->configureMigration($config);
         $this->horizon = $config['driver'] === 'horizon-id';
@@ -66,7 +73,8 @@ final class IdQueue extends RedisQueue
     private function resolvedStore(string $name): Store
     {
         return new Store($this->getConnection(), Store::key($name),
-            $this->config['mirror_bodies'] ?? false, $this->config['sparse_attempts'] ?? false);
+            $this->config['mirror_bodies'] ?? false, $this->config['sparse_attempts'] ?? false,
+            $this->config['notify'] ?? true);
     }
 
     /** Printable 128-bit identifiers. Older 32-character hex members remain opaque. */

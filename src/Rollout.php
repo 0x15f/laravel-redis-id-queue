@@ -77,6 +77,7 @@ final class Rollout
             ]));
             $entry['lazy_events'] ??= $options['lazy_events'] ?? false;
             $entry['sparse_attempts'] ??= $options['sparse_attempts'] ?? false;
+            $entry['notify'] ??= $options['notify'] ?? true;
             $entry['pack_encrypted'] ??= $options['pack_encrypted'] ?? false;
             // No new completion receipts when returning to JSON. Replay outstanding entries first.
             $entry['dashboard_receipts'] = $driver === 'horizon-id' && $dashboard === true

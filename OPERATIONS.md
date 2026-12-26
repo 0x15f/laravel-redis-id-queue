@@ -21,7 +21,7 @@ Alert on a nonzero quarantine count, repeated decoder errors, rising queue wait 
 | `:reserved` | Sorted set | IDs scored by reservation deadline |
 | `:leases` | Hash | Token assigned at reservation |
 | `:delayed` | Sorted set | IDs scored by next eligible time |
-| `:notify` | List | Wakeups for blocking workers |
+| `:notify` | List | Wake-ups for blocking workers. [Polling-only fleets](docs/Notifications.md) can turn them off. |
 | `:quarantine` | Hash | Unreadable bodies indexed by internal ID |
 
 An internal ID belongs to one dispatch. Treat it as an opaque string. A queue can contain both 32-character hexadecimal IDs and 22-character unpadded Base64URL IDs. Both encode 16 random bytes. It differs from the Laravel UUID shown in Horizon. The queue and the dashboard keep separate copies of a job with independent lifetimes.
@@ -33,6 +33,8 @@ Use the list and sorted set counts above for depth. The attempts hash can be abs
 The next worker that polls after `retry_after` can move an expired reservation back to the ready list. Each new reservation has a different token. Redis checks that token on release and acknowledgement. A worker that lost its reservation can still finish an external operation. Use an application-level idempotency key for operations such as charging an invoice.
 
 Keep `block_for` at its default of `null` or choose a finite positive interval. An indefinitely blocked worker may miss the time a delayed job becomes eligible. Each poll moves up to `migration_batch_size` jobs per sorted set (default 100). Horizon receives the bodies for those migrations. Lower the batch size if large retries cause memory spikes.
+
+Leave `ID_QUEUE_NOTIFY=true` if **any** consumer of the same physical queue uses a positive `block_for`. The [polling rollout](docs/Notifications.md#rollout-and-rollback) explains how to change this safely. The length of `:notify` is never a reliable backlog count.
 
 ## When a job cannot be read
 

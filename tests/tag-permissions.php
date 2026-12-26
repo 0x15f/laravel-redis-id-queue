@@ -80,6 +80,13 @@ try {
         || $admin->llen('batch:work:notify') !== 2) {
         throw new RuntimeException('Range command permission fallback failed');
     }
+    // This user also lacks EXISTS. A denied shortcut must not skip a due job.
+    $polling = new \IdQueue\Store($manager->connection(), 'work', notify: false);
+    if ($polling->poll('unused', 20, 3, 10, false) !== ['migrated' => []]
+        || $admin->lrange('batch:work', 0, -1) !== ['first', 'second', 'future']
+        || $admin->llen('batch:work:notify') !== 2) {
+        throw new RuntimeException('Polling fallback without EXISTS changed migration or wake-ups');
+    }
 } finally {
     $admin->rawCommand('ACL', 'DELUSER', $user);
     $admin->del('batch:work', 'batch:work:delayed', 'batch:work:notify');

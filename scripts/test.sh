@@ -49,3 +49,4 @@ php tests/operations.php "$horizon"
 php -d disable_functions=lz4_uncompress_raw tests/defer.php "$horizon"
 php -d disable_functions=lz4_uncompress_raw tests/defer.php "$horizon" --packed
 REDIS_PORT=16384 php tests/concurrency.php "$horizon"
+REDIS_PORT=16384 php tests/concurrency.php "$horizon" --polling

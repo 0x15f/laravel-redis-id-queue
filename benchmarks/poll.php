@@ -27,7 +27,8 @@ $redis = (new RedisManager($app, $client, ['default' => [
     'host' => '127.0.0.1', 'port' => 16387, 'prefix' => 'app_redis:',
 ]]))->connection();
 $fast = method_exists(Store::class, 'poll');
-$store = new Store($redis, 'idq:{orders}');
+$variant = $argv[5] ?? null;
+$store = $variant === 'quiet' ? new Store($redis, 'idq:{orders}', notify: false) : new Store($redis, 'idq:{orders}');
 if ($store->counts() !== [0, 0, 0]) {
     throw new RuntimeException('Expected an empty test queue.');
 }
@@ -48,15 +49,26 @@ function snapshot(Redis $redis): array
 
 $body = str_repeat('a', 256);
 $token = str_repeat('b', 32);
-foreach (['idle', 'ready', 'due'] as $case) {
+$cases = $variant === null ? ['idle', 'ready', 'due'] : ['idle', 'ready', 'due', 'reserved', 'busy', 'future'];
+foreach ($cases as $case) {
+    $waiting = in_array($case, ['idle', 'reserved', 'future'], true);
+    $held = in_array($case, ['reserved', 'busy'], true);
+    if ($held) {
+        $store->push('held', $body, 0, null);
+        if ($store->reserve('lease', 100) !== ['held', $body, 0]) {
+            throw new RuntimeException('Could not establish active reservation');
+        }
+    } elseif ($case === 'future') {
+        $store->push('future', $body, 0, 20);
+    }
     $count = 500;
     for ($i = -50; $i < $count; $i++) {
         if ($i === 0) {
             $before = snapshot($admin);
         }
         $id = str_pad((string) $i, 32, '0');
-        if ($case !== 'idle') {
-            $store->push($id, $body, 0, $case === 'ready' ? null : 10);
+        if (! $waiting) {
+            $store->push($id, $body, 0, $case === 'due' ? 10 : null);
         }
         $item = $fast ? $store->poll($token, 100, 10, 100, true)
             : ['migrated' => $store->migrate(10, 100, true)];
@@ -67,7 +79,7 @@ foreach (['idle', 'ready', 'due'] as $case) {
             }
             $item = $store->reserve($token, 100);
         }
-        if ($case === 'idle') {
+        if ($waiting) {
             if ($item !== null) {
                 throw new RuntimeException('Unexpected ready job.');
             }
@@ -76,11 +88,18 @@ foreach (['idle', 'ready', 'due'] as $case) {
         }
     }
     $after = snapshot($admin);
+    if ($held && ! $store->ack('held', 'lease')) {
+        throw new RuntimeException('Worker displaced a live reservation');
+    }
+    if ($case === 'future' && ($store->migrate(20, 1, true) !== [[$body, 0]]
+        || $store->reserve('later', 100) !== ['future', $body, 0] || ! $store->ack('future', 'later'))) {
+        throw new RuntimeException('Future job changed');
+    }
     if ($store->counts() !== [0, 0, 0]) {
         throw new RuntimeException('Queue did not drain.');
     }
     echo json_encode([
-        'version' => $fast ? 'poll' : 'v0.3.0',
+        'version' => $variant ?? ($fast ? 'poll' : 'v0.3.0'),
         'client' => $client,
         'case' => $case,
         'iterations' => $count,

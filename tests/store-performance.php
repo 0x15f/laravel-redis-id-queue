@@ -104,6 +104,50 @@ foreach ($client === 'predis' ? [true, false] : [true] as $exceptions) {
         }
         verify(! $redis->exists("$base:attempts") && $plain->counts() === [0, 0, 0], 'Mixed queue leaked state');
 
+        // Signals describe available work, not individual IDs. A worker
+        // that already took a signal may race either kind of reader.
+        $polling = new Store($redis, $base, true, true, false);
+        $plain->push('old', 'first', 0, null);
+        $polling->push('silent', 'second', 0, null);
+        $plain->push('last', 'third', 0, null);
+        verify((int) $redis->llen("$base:notify") === 2 && $redis->hget("$base:mirror", 'silent') === 'second'
+            && ! $redis->hexists("$base:attempts", 'silent'), 'Mixed push changed notifications, mirror or counters');
+        try {
+            $polling->block(1);
+            throw new RuntimeException('Polling worker entered BLPOP');
+        } catch (LogicException) {
+            verify((int) $redis->llen("$base:notify") === 2, 'Polling worker consumed a signal before rejecting block');
+        }
+        verify($plain->block(1) && (int) $redis->llen("$base:notify") === 1, 'Default worker lost its wake-up');
+        foreach ([[$polling, 'old', 1], [$plain, 'silent', 1], [$polling, 'last', 0]] as [$reader, $id, $signals]) {
+            verify($reader->reserve('reader', 30)[0] === $id && $reader->ack($id, 'reader')
+                && (int) $redis->llen("$base:notify") === $signals, 'Mixed readers consumed a wake-up out of order');
+        }
+        $plain->push('cleanup', 'old', 0, null);
+        verify($polling->clear() === 1 && ! $redis->exists("$base:notify"), 'Polling clear left a wake-up');
+
+        // The migrator decides whether a delayed or expired job needs
+        // a signal. Both Horizon and plain workers must preserve attempts.
+        $plain->push('due', 'later', 0, 10);
+        verify($polling->poll('idle', 30, 10, 1, true, true) === ['migrated' => [['later', 0]]]
+            && ! $redis->exists("$base:notify"), 'Horizon migration emitted a wake-up');
+        verify($polling->reserve('first', 20) === ['due', 'later', 0]
+            && $polling->release('due', 'first', 15), 'Polling release lost its job');
+        $polling->push('ahead', 'ready', 0, null);
+        verify(! $redis->exists("$base:notify")
+            && $polling->poll('second', 20, 15, 1, false, true) === ['ahead', 'ready', 0]
+            && ! $redis->exists("$base:notify"), 'Plain migration changed FIFO or emitted a wake-up');
+        verify($polling->poll('retry', 60, 20, 1, false) === ['migrated' => []]
+            && ! $redis->exists("$base:notify") && ! $plain->ack('ahead', 'second'), 'Polling expiry kept a lease or signalled');
+        foreach (['due', 'ahead'] as $id) {
+            verify($plain->reserve('drain', 60) === [$id, $id === 'due' ? 'later' : 'ready', 1]
+                && $plain->ack($id, 'drain'), 'Default reader lost a polling retry');
+        }
+        $polling->push('rollback', 'scheduled', 0, 40);
+        verify($plain->migrate(40, 1) === [['scheduled', 0]] && (int) $redis->llen("$base:notify") === 1
+            && $polling->reserve('drain', 60) === ['rollback', 'scheduled', 0]
+            && $polling->ack('rollback', 'drain') && ! $redis->exists("$base:notify"), 'Rollback lost a wake-up or job');
+
         $store->push('first', 'first due', 0, 30);
         $store->push('second', 'second due', 0, 30);
         $redis->set($base.':notify', 'not a list');
