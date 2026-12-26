@@ -284,7 +284,7 @@ final class Codec
         return hash_final($crc, true);
     }
 
-    private function restoreEncrypted(array $payload, string $codec, ?Encrypter &$cipher): array
+    private function restoreEncrypted(array $payload, string $codec, ?Encrypter &$cipher, bool &$metadataOnly): array
     {
         if (($payload['job'] ?? null) !== 'Illuminate\Queue\CallQueuedHandler@call'
             || ! is_string($payload['data']['command'] ?? null) || $codec === 'none') {
@@ -303,7 +303,12 @@ final class Codec
             throw new UnexpectedValueException('Invalid encrypted command body.');
         }
 
-        $payload['data']['command'] = $cipher->encrypt($data['bytes'], false);
+        // Authenticate and validate the inner frame even if the migration
+        // listener only needs metadata. Never expose this envelope as a job.
+        if (! $metadataOnly || $cipher::class !== \Illuminate\Encryption\Encrypter::class) {
+            $metadataOnly = false;
+            $payload['data']['command'] = $cipher->encrypt($data['bytes'], false);
+        }
 
         return $payload;
     }
@@ -326,6 +331,39 @@ final class Codec
     public function decode(#[\SensitiveParameter] string $bytes): array
     {
         return $this->decodeFrame($bytes);
+    }
+
+    /**
+     * Return just the fields used by Horizon's migration update. A custom
+     * cipher or references require the ordinary, already decoded snapshot.
+     *
+     * @internal
+     * @return array{string, int, string}|null
+     */
+    public function migrationFields(#[\SensitiveParameter] string $bytes, int $attempts, ?array &$eager): ?array
+    {
+        $eager = null;
+        $metadataOnly = true;
+        $value = $this->decodeFrame($bytes, $cipher, $metadataOnly);
+        if (! $metadataOnly) {
+            $eager = $value;
+
+            return null;
+        }
+
+        // Keep eager JSON validation, including UTF-8 in the plain command.
+        // The standard cipher's restored command is always ASCII Base64.
+        $command = $value['data']['command'];
+        if ($cipher === null && ! mb_check_encoding($command, 'UTF-8')) {
+            $eager = $value;
+
+            return null;
+        }
+        unset($value['data']['command']);
+        $value['attempts'] = $attempts;
+        json_encode($value, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+
+        return [$value['uuid'] ?? $value['id'], $attempts, $value['pushedAt'] ?? ''];
     }
 
     /**
@@ -375,7 +413,8 @@ final class Codec
         return false;
     }
 
-    private function decodeFrame(#[\SensitiveParameter] string $bytes, ?Encrypter &$cipher = null): array
+    private function decodeFrame(#[\SensitiveParameter] string $bytes, ?Encrypter &$cipher = null,
+        bool &$metadataOnly = false): array
     {
         $codec = self::compression($bytes);
         ['size' => $size, 'crc' => $crc] = unpack('Nsize/Ncrc', $bytes, 4);
@@ -432,6 +471,13 @@ final class Codec
             $payload = Metadata::restore($payload, $layout);
         }
 
+        if ($metadataOnly) {
+            $metadataOnly = is_string($payload['uuid'] ?? $payload['id'] ?? null)
+                && is_string($payload['pushedAt'] ?? '')
+                && is_array($payload['data'] ?? null) && ! self::hasReferences($payload)
+                && ($packed || is_string($payload['data']['command'] ?? null));
+        }
+
         if ($sealed) {
             if ($packed) {
                 if (($payload['job'] ?? null) !== 'Illuminate\Queue\CallQueuedHandler@call') {
@@ -445,7 +491,7 @@ final class Codec
                 }
             }
 
-            return $this->restoreEncrypted($payload, $codec, $cipher);
+            return $this->restoreEncrypted($payload, $codec, $cipher, $metadataOnly);
         }
 
         return $payload;

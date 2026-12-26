@@ -26,7 +26,7 @@ $base = [
         'after_commit' => true, 'retry_after' => 180, 'block_for' => 5, 'migration_batch_size' => -1],
     'second' => ['driver' => 'redis', 'codec' => 'lz4', 'compress_encrypted' => false, 'pack_encrypted' => false,
         'compact_metadata' => false, 'sparse_attempts' => false, 'lazy_events' => false, 'lazy_dispatch' => false,
-        'block_for' => 0, 'notify' => true, 'migration_window' => false],
+        'block_for' => 0, 'notify' => true, 'migration_window' => false, 'lazy_migrations' => false],
     'external' => ['driver' => 'sqs'],
     'fallback' => ['driver' => 'failover', 'connections' => ['redis', 'external']],
 ];
@@ -52,7 +52,7 @@ foreach (['legacy' => 'read', 'id' => true, 'only' => true] as $mode => $dashboa
     foreach ([false, true] as $horizon) {
         $config = applyToQueues(['mode' => $mode, 'compress_encrypted' => true, 'pack_encrypted' => true,
             'compact_metadata' => true, 'sparse_attempts' => true, 'lazy_events' => true, 'lazy_dispatch' => true,
-            'migration_window' => true], $horizon);
+            'migration_window' => true, 'lazy_migrations' => true], $horizon);
         $first = $config->get('queue.connections.redis');
         $second = $config->get('queue.connections.second');
         check($first['driver'] === ($horizon ? 'horizon-id' : 'redis-id'), 'Driver mismatch');
@@ -63,6 +63,7 @@ foreach (['legacy' => 'read', 'id' => true, 'only' => true] as $mode => $dashboa
         check($first['lazy_events'] && ! $second['lazy_events'], 'Lazy events override');
         check($first['lazy_dispatch'] && ! $second['lazy_dispatch'], 'Lazy dispatch override');
         check($first['migration_window'] && ! $second['migration_window'], 'Migration window override');
+        check($first['lazy_migrations'] && ! $second['lazy_migrations'], 'Lazy migrations override');
         check($first['sparse_attempts'] && ! $second['sparse_attempts'], 'Sparse attempts override');
         check($first['pack_encrypted'] && ! $second['pack_encrypted'], 'Packed command override');
         check($first['compact_metadata'] === true && $second['compact_metadata'] === false, 'Compact metadata override');
@@ -82,6 +83,7 @@ $config = applyToQueues(['mode' => 'id', 'connections' => 'redis', 'dashboard' =
 check($config->get('queue.connections.redis.lazy_events') === false, 'Lazy events must be opt-in');
 check($config->get('queue.connections.redis.lazy_dispatch') === false, 'Lazy dispatch must be opt-in');
 check($config->get('queue.connections.redis.migration_window') === false, 'Migration window must be opt-in');
+check($config->get('queue.connections.redis.lazy_migrations') === false, 'Lazy migrations must be opt-in');
 check($config->get('queue.connections.redis.sparse_attempts') === false, 'Sparse attempts must be opt-in');
 check($config->get('queue.connections.redis.pack_encrypted') === false, 'Packing must be opt-in');
 check($config->get('queue.connections.redis.compact_metadata') === false, 'Compact metadata must be opt-in');

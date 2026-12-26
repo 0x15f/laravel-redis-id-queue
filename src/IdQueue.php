@@ -419,16 +419,33 @@ final class IdQueue extends RedisQueue
         // the arrays and need JSON only for listeners using the raw value.
         $migration = new JobsMigrated([]);
         $reuse = null;
+        $lazy = ($this->config['lazy_migrations'] ?? false) && count($due) > 1;
+        $eligible = null;
         // Release each wire frame before building its Horizon JSON.
         for ($i = 0, $count = count($due); $i < $count; $i++) {
+            // Preserve same-poll reuse for the first job. Check the listener
+            // only once we see a large expanded frame, outside codec recovery.
+            $defer = $lazy && ! ($i === 0 && $canReuse) && strlen($due[$i][0]) >= 12
+                && unpack('N', $due[$i][0], 4)[1] >= 4096
+                && ($eligible ??= MigrationPayload::eligible($this->container));
             try {
+                $attempts = (int) $due[$i][1];
+                $eager = null;
+                if ($defer) {
+                    $deferred = MigrationPayload::capture($this->codec, $due[$i][0], $attempts,
+                        $this->getConnectionName(), $name, $eager);
+                    if ($deferred !== null) {
+                        $migration->payloads->push($deferred);
+                        unset($due[$i]);
+                        continue;
+                    }
+                }
                 $payload = new JobPayload('{}');
                 if ($i === 0 && $canReuse) {
                     [$payload->decoded, $reuse] = $this->codec->decodeMigrating($due[$i][0]);
                 } else {
-                    $payload->decoded = $this->codec->decode($due[$i][0]);
+                    $payload->decoded = $eager ?? $this->codec->decode($due[$i][0]);
                 }
-                $attempts = (int) $due[$i][1];
                 if (($payload->decoded['attempts'] ?? null) !== $attempts) {
                     $payload->decoded['attempts'] = $attempts;
                 }

@@ -350,6 +350,7 @@ config(['queue.connections.window' => [
     'driver' => 'horizon-id', 'connection' => 'jobs', 'queue' => 'window',
     'mirror_bodies' => true, 'compress_encrypted' => true, 'pack_encrypted' => true,
     'migration_window' => true, 'migration_batch_size' => 2,
+    'lazy_migrations' => in_array('--inline', $argv, true),
 ]]);
 $window = app('queue')->connection('window');
 foreach ($targets as [$name]) {

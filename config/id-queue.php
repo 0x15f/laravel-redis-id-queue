@@ -12,6 +12,8 @@ return [
     'compact_metadata' => env('ID_QUEUE_COMPACT_METADATA', false),
     'exclude_encrypted' => [],
     'lazy_events' => env('ID_QUEUE_LAZY_EVENTS', false),
+    // Keep large migration payloads encoded for Horizon's stock listener on PHP 8.4+.
+    'lazy_migrations' => env('ID_QUEUE_LAZY_MIGRATIONS', false),
     // Defer the Laravel JobQueueing and JobQueued payload on PHP 8.4+.
     'lazy_dispatch' => env('ID_QUEUE_LAZY_DISPATCH', false),
     // Keep up to 1 MiB of encoded delayed jobs for subsequent Horizon polls.

@@ -46,9 +46,9 @@ def plan():
                         yield (client, *case, encrypted), i + 1, tuple(SOURCES)[(i + offset) % 4]
 
 
-def prepare(source, target, version):
+def prepare(source, target, version, *, fingerprints=SOURCES):
     # Reuse the inline push test's queue, history, command, tag and memory checks.
-    script, _ = counters.prepare(source, target, version, counters.INLINE_PUSH, fingerprints=SOURCES)
+    script, _ = counters.prepare(source, target, version, counters.INLINE_PUSH, fingerprints=fingerprints)
     edits = {
         # Equal scores in the delayed sorted set are ordered by random member.
         # Check every job index exactly once. Only immediate jobs are FIFO.

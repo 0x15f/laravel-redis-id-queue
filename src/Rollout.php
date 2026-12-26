@@ -76,6 +76,7 @@ final class Rollout
                 ...($entry['required_codecs'] ?? []), $entry['codec'],
             ]));
             $entry['lazy_events'] ??= $options['lazy_events'] ?? false;
+            $entry['lazy_migrations'] ??= $options['lazy_migrations'] ?? false;
             $entry['lazy_dispatch'] ??= $options['lazy_dispatch'] ?? false;
             $entry['migration_window'] ??= $options['migration_window'] ?? false;
             $entry['sparse_attempts'] ??= $options['sparse_attempts'] ?? false;

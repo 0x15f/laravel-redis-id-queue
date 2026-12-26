@@ -63,6 +63,7 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         'sparse_attempts' => $phase === 'sparse', 'connection' => 'default',
         'notify' => $phase === 'dense' || $phase === 'drain',
         'compact_metadata' => $metadata, 'pack_encrypted' => $metadata,
+        'lazy_migrations' => true,
     ]]);
     $queue = app('queue')->connection($driver);
     $base = $queue->getQueue(null);
@@ -72,15 +73,18 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         verify($queue->size() === 0, 'Use a fresh prefix');
         $queue->push(new CounterProbe($body));
         $queue->later(0, new CounterProbe($body));
+        // Two due jobs while the immediate job is still at the head let
+        // a new worker exercise lazy migrations on an older producer's data.
+        $queue->later(0, new CounterProbe($body));
         if ($metadata) {
             $bodies = $redis->hvals("$base:bodies");
-            verify(count($bodies) === 2, 'Missing queue bodies');
+            verify(count($bodies) === 3, 'Missing queue bodies');
             foreach ($bodies as $frame) {
                 verify(substr($frame, 0, 4) === "IQ\x04\x01" && ord($frame[12]) === ($driver === 'horizon-id' ? 7 : 3),
                     'Expected packed IQ4 Zstd body');
             }
         }
-        verify((int) $redis->hlen("$base:attempts") === ($phase === 'dense' ? 2 : 0), 'Initial counters');
+        verify((int) $redis->hlen("$base:attempts") === ($phase === 'dense' ? 3 : 0), 'Initial counters');
         verify((int) $redis->llen("$base:notify") === (int) ($phase === 'dense'), 'Initial wake-ups');
     } elseif ($phase === 'release') {
         $job = $queue->pop();
@@ -89,7 +93,7 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
     } else {
         verify($phase === 'drain', 'Unknown phase');
         CounterProbe::$received = [];
-        foreach ([1, 2] as $expected) {
+        foreach ([1, 1, 2] as $expected) {
             $job = $queue->pop();
             verify($job->attempts() === $expected, 'Wrong attempt after migration');
             $job->fire();
@@ -98,7 +102,7 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
                 verify($record->status === 'completed', 'Missing Horizon completion');
             }
         }
-        verify(CounterProbe::$received === [$body, $body] && $queue->size() === 0, 'Delivery mismatch');
+        verify(CounterProbe::$received === [$body, $body, $body] && $queue->size() === 0, 'Delivery mismatch');
         foreach ([':attempts', ':bodies', ':leases', ':quarantine', ':notify'] as $suffix) {
             verify(! $redis->exists($base.$suffix), 'Unexpected queue residue');
         }

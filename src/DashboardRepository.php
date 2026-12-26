@@ -163,6 +163,11 @@ LUA;
         $keys = [];
         $args = [$this->timestamp(), $delay === null ? '' : (string) $delay, (int) $restore];
         foreach ($jobs as $payload) {
+            if ($delay === 0 && ! $restore && ($fields = MigrationPayload::fields($payload)) !== null) {
+                $keys[] = $fields[0];
+                array_push($args, $fields[1], $fields[2], '');
+                continue;
+            }
             $keys[] = $payload->id();
             $args[] = $payload->decoded['attempts'] ?? 0;
             $args[] = $payload->decoded['pushedAt'] ?? '';

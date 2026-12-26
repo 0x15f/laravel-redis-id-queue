@@ -40,6 +40,12 @@ foreach (['zstd', 'lz4'] as $name) {
         $decoded = $codec->decode($frame);
         check($cipher->decrypt($decoded['data']['command']) === $input, 'Command changed');
         check($decoded['nested'] === $payload['nested'], 'Metadata changed');
+        $delayed = $payload;
+        unset($delayed['nested']);
+        $delayed['id'] = 'probe';
+        check($codec->migrationFields($codec->encode($delayed), 1, $eager) === ['probe', 1, ''] && $eager === null,
+            'Migration could not validate an encrypted frame');
+        unset($delayed);
     }
 
     // Application code can supply references even though Laravel JSON does not.
@@ -75,10 +81,44 @@ $alias = 'original';
 $frame = $codec->encode(['first' => &$alias, 'nested' => ['second' => &$alias], 'pad' => str_repeat('z', 8192)]);
 [$migration, $reuse] = $codec->decodeMigrating($frame);
 check($reuse === null, 'Shared references are unsafe across listener calls');
+$field = 'same';
+$shared = $codec->encode(['id' => 'shared', 'data' => ['command' => &$field], 'copy' => &$field]);
+check($codec->migrationFields($shared, 1, $eager) === null && $eager['copy'] === $field,
+    'Shared command deferred');
+$badText = $codec->encode(['id' => 'invalid', 'data' => ['command' => "bad\xff"]]);
+check($codec->migrationFields($badText, 1, $eager) === null && $eager['data']['command'] === "bad\xff",
+    'Invalid command bypassed ordinary JSON handling');
+$badMetadata = $codec->encode(['id' => 'invalid', 'data' => ['command' => 'valid'], 'tag' => "\xff"]);
+try {
+    $codec->migrationFields($badMetadata, 0, $eager);
+    throw new RuntimeException('Invalid tag reached the migration update');
+} catch (JsonException) {
+}
 foreach ([false, true] as $pack) {
     $codec = new Codec('zstd', 0, true, [], $pack);
     $payload['data']['command'] = $cipher->encrypt(str_repeat('secret', 8192));
+    unset($payload['nested']);
+    $payload['uuid'] = 'dispatch';
+    $payload['id'] = 'other';
+    $payload['pushedAt'] = '112.125';
     $frame = $codec->encode($payload);
+    check($codec->migrationFields($frame, 3, $eager) === ['dispatch', 3, '112.125'] && $eager === null,
+        'Migration did not project authenticated fields');
+    $corrupt = $frame;
+    $corrupt[8] = $corrupt[8] ^ "\x01";
+    try {
+        $codec->migrationFields($corrupt, 3, $eager);
+        throw new RuntimeException('Invalid checksum reached the migration update');
+    } catch (UnexpectedValueException) {
+    }
+    Container::getInstance()->instance(Cipher::class, new Encrypter(random_bytes(32), 'aes-256-cbc'));
+    try {
+        $codec->migrationFields($frame, 3, $eager);
+        throw new RuntimeException('Missing key was ignored by the migration update');
+    } catch (DecryptException) {
+    } finally {
+        Container::getInstance()->instance(Cipher::class, $cipher);
+    }
     [$migration, $reuse] = $codec->decodeMigrating($frame);
     $command = $migration['data']['command'];
     $migration['data']['command'] = 'edited';
@@ -93,6 +133,9 @@ foreach ([false, true] as $pack) {
     Container::getInstance()->instance(Cipher::class, $custom);
     check($reuse() === null, 'Changed cipher accepted');
     check($codec->decodeMigrating($frame)[1] === null, 'Cached a custom encrypter result');
+    check($codec->migrationFields($frame, 3, $eager) === null
+        && $custom->decrypt($eager['data']['command']) === str_repeat('secret', 8192),
+        'Custom cipher lost the ordinary command');
     Container::getInstance()->instance(Cipher::class, $cipher);
 }
 

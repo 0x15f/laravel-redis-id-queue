@@ -188,7 +188,8 @@ final class ServiceProvider extends Provider
                     }
 
                     foreach (['mirror_bodies', 'sparse_attempts', 'dashboard_receipts', 'compress_encrypted',
-                        'pack_encrypted', 'compact_metadata', 'lazy_events', 'lazy_dispatch', 'migration_window'] as $flag) {
+                        'pack_encrypted', 'compact_metadata', 'lazy_events', 'lazy_dispatch', 'migration_window',
+                        'lazy_migrations'] as $flag) {
                         if (isset($config[$flag]) && ! is_bool($config[$flag])) {
                             throw new InvalidArgumentException("$flag must be a boolean.");
                         }

@@ -75,6 +75,11 @@ foreach (['aes-128-cbc', 'aes-256-cbc', 'aes-128-gcm', 'aes-256-gcm'] as $algori
     $frame = $compressed->encode($payload);
     check(str_starts_with($frame, "IQ\x03\x01"), 'Expected packed Zstd frame');
     check($cipher->decrypt($reader->decode($frame)['data']['command']) === $input, 'Decrypted bytes changed');
+    foreach ([$plain, $compressed] as $writer) {
+        $delayed = $writer->encode(['id' => 'schedule'] + $payload);
+        check($reader->migrationFields($delayed, 0, $eager) === ['schedule', 0, ''] && $eager === null,
+            'Could not project a packed migration');
+    }
     foreach ([0, 2, 3, 7, 8, 11, 15, strlen($frame) - 1] as $index) {
         $bad = $frame;
         $bad[$index] = $bad[$index] ^ "\x01";

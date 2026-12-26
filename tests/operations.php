@@ -88,6 +88,7 @@ verify($checked['readable_frame_versions'] === [1, 2, 3, 4] && $checked['compact
     'Incorrect IQ4 capabilities');
 verify($checked['lazy_dispatch'] === \IdQueue\DispatchEvents::supported(), 'Incorrect Laravel event capability');
 verify($checked['migration_window'] === false, 'Unexpected queue-only migration window');
+verify($checked['lazy_migrations'] === false, 'Unexpected queue-only lazy migrations');
 verify($checked['pack_encrypted']
     && ! $checked['lazy_events'] && $checked['packable_envelope'] && ! $checked['compress_encrypted'], 'Unexpected packing capabilities');
 
