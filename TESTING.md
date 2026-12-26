@@ -2,6 +2,8 @@
 
 Run the commands from the repository root in one Bash session. The [recorded results](BENCHMARK.md) can be rebuilt offline with Python 3.10+ and its standard library. A fresh run also needs PHP, Testbench and isolated Redis instances.
 
+The [command encoding comparison](docs/CommandEncoding.md#reproduce) measures PHP heap and CPU for packing and event JSON, then measures complete jobs with Horizon enabled.
+
 The [idle polling comparison](docs/IdleProbe.md#reproduce) checks the number of commands sent when idle, when leases or delayed jobs exist and when jobs arrive between empty polls. It measures reservation latency separately from throughput.
 
 The [small job comparison](docs/SmallDispatch.md#reproduce) isolates payload preparation and measures enqueue, drain and dashboard reads. It includes a separate experiment with Lua page reads that was excluded from production code.

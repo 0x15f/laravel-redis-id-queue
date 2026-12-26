@@ -5,6 +5,7 @@ declare(strict_types=1);
 use IdQueue\EventJson;
 
 require __DIR__.'/../src/EventJson.php';
+require __DIR__.'/../src/PackedCommand.php';
 
 function cpuMicros(): int
 {

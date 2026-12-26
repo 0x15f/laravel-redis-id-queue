@@ -41,9 +41,7 @@ final class EventJson
             && is_array($data['data'])
             && ! ReflectionReference::fromArrayElement($data, 'data')
             && ! ReflectionReference::fromArrayElement($data['data'], 'command')
-            // Reject slash-bearing Base64 before scanning the full alphabet.
-            && ! str_contains($command, '/')
-            && strspn($command, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+=') === strlen($command)) {
+            && self::canCopy($command)) {
             $data['data']['command'] = '';
             $metadata = json_encode($data, $flags);
             if ($metadata === false) {
@@ -60,6 +58,12 @@ final class EventJson
         }
 
         return json_encode($data, $flags);
+    }
+
+    private static function canCopy(#[\SensitiveParameter] string $command): bool
+    {
+        // A slash is the only Base64 character normally escaped by JSON.
+        return ! str_contains($command, '/') && PackedCommand::decodeBase64($command) !== null;
     }
 
     public static function capture(#[\SensitiveParameter] array $data, int $flags = 0): ?self
@@ -87,7 +91,20 @@ final class EventJson
 
     public function value(): string
     {
-        return $this->value ??= substr_replace(
+        if ($this->value !== null) {
+            return $this->value;
+        }
+
+        if (! ($this->flags & JSON_NUMERIC_CHECK) && ! str_starts_with($this->command, 'O:')
+            && self::canCopy($this->command)) {
+            // Replace null with the quotes before inserting the command so
+            // materialization needs only one command-sized output buffer.
+            $metadata = substr_replace($this->metadata, '""', $this->offset, 4);
+
+            return $this->value = substr_replace($metadata, $this->command, $this->offset + 1, 0);
+        }
+
+        return $this->value = substr_replace(
             $this->metadata, json_encode($this->command, $this->flags | JSON_THROW_ON_ERROR), $this->offset, 4
         );
     }

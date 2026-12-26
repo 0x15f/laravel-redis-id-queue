@@ -66,6 +66,33 @@ foreach ([$safe, substr($safe, 1), $safe.'==', $safe.'/', $safe.'\\', $safe.'"',
         verify(EventJson::encode($input) === json_encode($input, $flags), 'Eager command JSON changed');
     }
 }
+// Strict Base64 decoding still accepts whitespace and slashes. Keep the
+// length divisible by four and test both sides of a 64 KiB boundary.
+$large = str_repeat($safe, 8);
+foreach (['AAAA', 'AA==', 'AAA=', " \t\r\n", "A\nAA", '/AAA', 'A"AA', "A\0AA", "A\\AA", "AéA", "A\xc3AA"] as $bytes) {
+    $command = substr_replace($large, $bytes, str_ends_with($bytes, '=') ? -4 : 65535, 4);
+    $input = ['data' => ['command' => $command], 'name' => 'café'];
+    if (json_encode($input) === false) {
+        verify(EventJson::encode($input, false) === false && json_last_error() === JSON_ERROR_UTF8
+            && EventJson::capture($input) === null, 'Invalid UTF-8 crossed a chunk boundary');
+        continue;
+    }
+    foreach ([$input, ['hook' => ['command' => '']] + $input] as $payload) {
+        verify(EventJson::encode($payload) === json_encode($payload, $flags), 'Large command JSON changed');
+        if (PHP_VERSION_ID >= 80400) {
+            foreach ([0, $flags] as $options) {
+                verify(EventJson::capture($payload, $options)?->value() === json_encode($payload, $options),
+                    'Deferred command JSON changed');
+            }
+        }
+    }
+}
+if (PHP_VERSION_ID >= 80400) {
+    $input = ['data' => ['command' => str_repeat('0', 16384)]];
+    verify(EventJson::capture($input, JSON_NUMERIC_CHECK)?->value() === json_encode($input, JSON_NUMERIC_CHECK),
+        'Numeric conversion was skipped');
+}
+unset($large, $payload, $command);
 $ref = ['command' => &$safe];
 $input = ['data' => &$ref];
 verify(EventJson::encode($input) === json_encode($input, $flags) && strlen($safe) === 16384,

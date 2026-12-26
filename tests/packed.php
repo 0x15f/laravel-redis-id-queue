@@ -113,6 +113,39 @@ foreach (['aes-128-cbc', 'aes-256-cbc', 'aes-128-gcm', 'aes-256-gcm'] as $algori
     echo "PASS packed command round trip, storage bounds and fallback ($algorithm)\n";
 }
 
+// Compare with the full round trip at every byte of a complete or padded
+// group, including bytes that PHP accepts as insignificant whitespace.
+foreach (['a', 'ab', 'abc'] as $tail) {
+    $original = base64_encode(str_repeat('abc', 22).$tail);
+    for ($index = 0; $index < strlen($original); $index++) {
+        for ($byte = 0; $byte < 256; $byte++) {
+            $sample = $original;
+            $sample[$index] = chr($byte);
+            $raw = base64_decode($sample);
+            $expected = base64_encode($raw) === $sample ? $raw : null;
+            check(PackedCommand::decodeBase64($sample) === $expected, 'Base64 round trip changed');
+        }
+    }
+}
+
+// Exercise both canonicality checks, including forms PHP's strict decoder
+// can decode but would spell differently when re-encoded.
+// Each 12-byte segment preserves the padding of both layers.
+foreach ([0, 131072] as $repeat) {
+    $prefix = '{"iv":"test","value":"'.str_repeat('QUJDQUJDQUJD', $repeat);
+    $suffix = '","mac":"test"}';
+    $command = base64_encode($prefix.'Zg=='.$suffix);
+    check(PackedCommand::pack($command) !== null, 'Canonical padded command rejected');
+    foreach (['Z!g==', 'Z=g=', 'Zg', 'Zh==', "Z\tg=="] as $tail) {
+        check(PackedCommand::pack(base64_encode($prefix.$tail.$suffix)) === null, 'Invalid inner Base64 accepted');
+    }
+    foreach (['!', '=', "\t"] as $insert) {
+        check(PackedCommand::pack(substr_replace($command, $insert, 8, 0)) === null, 'Invalid outer Base64 accepted');
+    }
+    check(PackedCommand::pack(rtrim($command, '=')) === null, 'Unpadded outer Base64 accepted');
+    unset($prefix, $command);
+}
+
 // The first fragment must align both Base64 streams, whatever the prefix
 // length. The final fragment may need zero, one or two padding bytes.
 foreach ([0, 1, 2] as $extra) {

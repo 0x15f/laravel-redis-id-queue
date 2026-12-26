@@ -21,7 +21,7 @@ The extra encryption operations have a CPU and memory cost. Compare [measured co
 
 ## Pack encrypted commands
 
-Laravel wraps ciphertext in Base64 inside a second Base64-encoded JSON object. When `pack_encrypted` is enabled, the driver stores the ciphertext as binary and keeps the surrounding JSON bytes, including the IV, MAC and tag. It checks that rebuilding the command reproduces the encrypted input byte for byte. Laravel still handles encryption and authentication. The IQ3 frame checksum detects accidental corruption and provides no authentication.
+Laravel wraps ciphertext in Base64 inside a second Base64-encoded JSON object. When `pack_encrypted` is enabled, the driver stores the ciphertext as binary and keeps the surrounding JSON bytes, including the IV, MAC and tag. It [checks both Base64 layers](CommandEncoding.md) so rebuilding the command reproduces the encrypted input byte for byte. Laravel still handles encryption and authentication. The IQ3 frame checksum detects accidental corruption and provides no authentication.
 
 The setting is off by default and applies to new ID queue writes and their compact Horizon records. It works independently of `compress_encrypted`.
 

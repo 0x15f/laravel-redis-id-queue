@@ -23,7 +23,7 @@ In the [original size and tag benchmarks](BENCHMARK.md), 64 KiB synthetic catalo
 
 Small jobs containing only a model ID can use **more Redis memory** because of the extra bookkeeping. For large backlogs, [sparse attempt counters](docs/Counters.md) let Redis wait until the first reservation to allocate the counter. The setting is off by default. Upgrade readers and queue inspection tools first.
 
-Encrypted compression adds CPU work on dispatch, reservation and dashboard reads. See the [encrypted-job measurements](docs/EncryptedBenchmarks.md) and [cost of recovery options](docs/Overhead.md) before sizing workers and Redis.
+Encrypted compression adds CPU work on dispatch, reservation and dashboard reads. See the [encrypted-job measurements](docs/EncryptedBenchmarks.md), [command encoding costs](docs/CommandEncoding.md) and [cost of recovery options](docs/Overhead.md) before sizing workers and Redis.
 
 **Small jobs** can use [IQ4 metadata](docs/Metadata.md) to omit repeated Laravel and Horizon field names. The layout must match exactly. Payload hooks and log context can cause a fallback. **Upgrade every reader before enabling writes.**
 

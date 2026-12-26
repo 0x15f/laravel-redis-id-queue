@@ -12,6 +12,7 @@ if (! isset($argv[4]) || ! in_array($argv[3], ['previous', 'current'], true)) {
 }
 require $argv[1].'/src/JobPayload.php';
 require $argv[2].'/src/EventJson.php';
+require $argv[2].'/src/PackedCommand.php';
 require $argv[2].'/src/PendingPayload.php';
 $variant = $argv[3];
 $trial = (int) $argv[4];

@@ -21,8 +21,8 @@ final class PackedCommand
 
     public static function pack(#[\SensitiveParameter] string $command): ?array
     {
-        $json = base64_decode($command);
-        if ($json === false || ! str_starts_with($json, '{"iv":"')) {
+        $json = self::decodeBase64($command);
+        if ($json === null || ! str_starts_with($json, '{"iv":"')) {
             return null;
         }
 
@@ -36,30 +36,37 @@ final class PackedCommand
             return null;
         }
 
-        // Check each layer separately for large inputs. Avoid holding the
-        // original command, the decoded bytes and a second full command at once.
-        $large = strlen($json) >= 1048576;
-        if ($large && base64_encode($json) !== $command) {
-            return null;
-        }
-
-        $value = base64_decode(substr($json, $start, $end - $start));
-        if ($value === false || $value === '') {
-            return null;
-        }
-
-        $parts = [substr($json, 0, $start), $value, substr($json, $end)];
-        if ($large) {
-            $encoded = base64_encode($value);
-
-            return strlen($encoded) === $end - $start
-                && substr_compare($json, $encoded, $start, strlen($encoded)) === 0 ? $parts : null;
-        }
-
+        $prefix = substr($json, 0, $start);
+        $suffix = substr($json, $end);
+        $encoded = substr($json, $start, $end - $start);
         unset($json);
+        $value = self::decodeBase64($encoded);
 
-        // Preserve custom and noncanonical input exactly or use the old format.
-        return self::render($parts) === $command ? $parts : null;
+        return $value === null ? null : [$prefix, $value, $suffix];
+    }
+
+    /** @internal Accept only nonempty input that base64_encode would reproduce exactly. */
+    public static function decodeBase64(#[\SensitiveParameter] string $encoded): ?string
+    {
+        if ($encoded === '' || strlen($encoded) % 4 !== 0) {
+            return null;
+        }
+
+        // Strict decoding still skips whitespace. Check the exact encoded
+        // length and the spelling of any partial group, including padding.
+        $decoded = base64_decode($encoded, true);
+        if ($decoded === false || strlen($encoded) !== 4 * intdiv(strlen($decoded) + 2, 3)) {
+            return null;
+        }
+
+        // Only the final quartet can contain unused bits. Re-encode at
+        // most two bytes instead of copying the entire encrypted command.
+        $tail = strlen($decoded) % 3;
+        if ($tail && ! str_ends_with($encoded, base64_encode(substr($decoded, -$tail)))) {
+            return null;
+        }
+
+        return $decoded;
     }
 
     public static function unpack(#[\SensitiveParameter] mixed $parts, int $bodySize, int $limit, bool $exact): string
