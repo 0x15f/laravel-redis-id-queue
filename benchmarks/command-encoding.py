@@ -29,8 +29,8 @@ def plan():
                         yield (client, *case, encrypted), i + 1, tuple(SOURCES)[(i + offset) % 3]
 
 
-def prepare(source, target, version):
-    script = fixture.prepare(source, target, version, fingerprints=SOURCES)
+def prepare(source, target, version, *, fingerprints=SOURCES):
+    script = fixture.prepare(source, target, version, fingerprints=fingerprints)
     if version != 'v0.3.0':
         # Enable IQ4 and packing independently of lazy event options.
         text = script.read_text()

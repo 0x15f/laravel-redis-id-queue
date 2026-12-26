@@ -2,6 +2,8 @@
 
 Run the commands from the repository root in one Bash session. The [recorded results](BENCHMARK.md) can be rebuilt offline with Python 3.10+ and its standard library. A fresh run also needs PHP, Testbench and isolated Redis instances.
 
+The [push tag comparison](docs/PushTags.md#reproduce) verifies Redis command counts for unmonitored, monitored and tagless pushes. A second test measures fresh Horizon connections.
+
 The [command encoding comparison](docs/CommandEncoding.md#reproduce) measures PHP heap and CPU for packing and event JSON, then measures complete jobs with Horizon enabled.
 
 The [idle polling comparison](docs/IdleProbe.md#reproduce) checks the number of commands sent when idle, when leases or delayed jobs exist and when jobs arrive between empty polls. It measures reservation latency separately from throughput.

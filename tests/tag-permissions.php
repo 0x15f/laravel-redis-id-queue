@@ -239,3 +239,60 @@ try {
     $admin->del('batch:work', 'batch:work:delayed', 'batch:work:notify');
 }
 echo "PASS $client migration with ZREM only\n";
+
+// The enqueue script can see a denied SCARD after inserting the job, or
+// Redis can reject its extended key list before the first write.
+final class TaggedAclJob
+{
+    public function tags(): array
+    {
+        return ['watched', 'ignored'];
+    }
+}
+
+config(['id-queue.mode' => 'off', 'id-queue.inline_push' => true, 'horizon.use' => 'default']);
+$app->register(\IdQueue\ServiceProvider::class);
+foreach (['no-scard', 'split-keys'] as $case) {
+    $user = 'push-'.bin2hex(random_bytes(8));
+    $prefix = $user.':';
+    $password = bin2hex(random_bytes(32));
+    $rules = $case === 'no-scard'
+        ? ["~{$prefix}*", '+smembers']
+        : ["~{$prefix}idq:*", "~{$prefix}*_jobs", "~{$prefix}????????-????-????-????-????????????",
+            "~{$prefix}watched", "(+smembers ~{$prefix}monitoring)"];
+    if (! $admin->rawCommand('ACL', 'SETUSER', $user, 'reset', 'on', '>'.$password,
+        '+ping', '+select', '+client', '+eval', '+evalsha', '+set', '+exists', '+hexists', '+hset',
+        '+hsetnx', '+llen', '+rpush', '+zadd', '+expireat', ...$rules)) {
+        throw new RuntimeException($admin->getLastError());
+    }
+    try {
+        $server = ['host' => '127.0.0.1', 'port' => 16845, 'username' => $user, 'password' => $password];
+        $manager = new RedisManager($app, $client, [
+            'options' => ['prefix' => $prefix], 'default' => $server, 'horizon' => $server,
+        ]);
+        $app->instance('redis', $manager);
+        $app->forgetInstance(\Laravel\Horizon\Contracts\JobRepository::class);
+        $app->forgetInstance(\Laravel\Horizon\Contracts\TagRepository::class);
+        config(["queue.connections.$user" => [
+            'driver' => 'horizon-id', 'queue' => 'orders', 'connection' => 'default', 'codec' => 'none',
+        ]]);
+        $admin->sadd($prefix.'monitoring', 'watched');
+        $queue = app('queue')->connection($user);
+        $id = $queue->push(new TaggedAclJob);
+        $key = $prefix.$queue->getQueue(null);
+        $member = $admin->lindex($key, 0);
+        if (count($admin->keys($prefix.'idq:inline:*')) !== 1
+            || ! is_string($member) || $admin->llen($key) !== 1 || $admin->llen($key.':notify') !== 1
+            || $admin->hlen($key.':bodies') !== 1 || $admin->hget($prefix.$id, 'status') !== 'pending'
+            || $admin->hget($key.':bodies', $member) !== $admin->hget($prefix.$id, 'payload')
+            || $admin->zrange($prefix.'watched', 0, -1) !== [$id] || $admin->exists($prefix.'ignored')) {
+            throw new RuntimeException("Missing or duplicate inline push or tag on $case");
+        }
+    } finally {
+        $admin->rawCommand('ACL', 'DELUSER', $user);
+        if ($keys = $admin->keys($prefix.'*')) {
+            $admin->del(...$keys);
+        }
+    }
+}
+echo "PASS $client inline push tag permissions and single publication\n";

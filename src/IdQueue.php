@@ -55,14 +55,16 @@ final class IdQueue extends RedisQueue
     private bool $lazyDispatch = false;
     private bool $migrationWindow = false;
     private bool $inlinePush = false;
+    private bool $inlineTags = false;
     private bool $idleProbe = false;
     /** @var array<string, int> Consecutive empty polls, or a negative cooldown after an immediate miss. */
     private array $idlePolls = [];
 
     /** @internal */
-    public function enableInlinePush(): void
+    public function enableInlinePush(bool $tags = false): void
     {
         $this->inlinePush = true;
+        $this->inlineTags = $tags;
     }
 
     public function setConfig(array $config)
@@ -371,7 +373,9 @@ final class IdQueue extends RedisQueue
                 if ($this->inlinePush && is_object($job) && InlinePush::supportsDelay($delay)
                     && strlen($body) <= 1048576 && $this->connection === config('horizon.use', 'default')
                     && InlinePush::eligible($this->container)) {
-                    $inline = InlinePush::capture($pending, fn () => $this->event($name, $event));
+                    $inline = InlinePush::capture($pending, fn () => $this->event($name, $event),
+                        $this->inlineTags && ! empty($value['tags']) && is_array($value['tags'])
+                            && HorizonTags::canCheckInRedis($value['tags']));
                 } else {
                     $this->event($name, $event);
                 }
@@ -391,7 +395,11 @@ final class IdQueue extends RedisQueue
             }
             $event = new JobPushed('{}');
             $event->payload = $prepared;
-            $this->event($name, $event);
+            if ($inline?->emptyMonitoringKey !== null) {
+                InlinePushTags::dispatch($this->container['events'], $event, $inline, fn () => $this->event($name, $event));
+            } else {
+                $this->event($name, $event);
+            }
         }
 
         return $value['id'] ?? $value['uuid'] ?? null;

@@ -11,6 +11,7 @@ use Laravel\Horizon\Contracts\TagRepository;
 use Laravel\Horizon\Events\JobPending;
 use Laravel\Horizon\Events\JobPushed;
 use Laravel\Horizon\Listeners\StoreJob;
+use Laravel\Horizon\Listeners\StoreMonitoredTags;
 use Laravel\Horizon\Stopwatch;
 
 use function Orchestra\Testbench\container;
@@ -23,13 +24,14 @@ function check(bool $ok, string $why): void
 }
 
 // Use the isolated suite server exclusively. INFO counts all clients.
-function scripts(Redis $meter): array
+function scripts(Redis $meter, bool $withTags = false): array
 {
     $info = $meter->rawCommand('INFO', 'commandstats');
-    preg_match_all('/^cmdstat_(evalsha|eval):calls=(\d+),/m', $info, $matches);
+    preg_match_all('/^cmdstat_(evalsha|eval|scard|smembers):calls=(\d+),/m', $info, $matches);
     $counts = array_combine($matches[1], $matches[2]);
+    $calls = [(int) ($counts['evalsha'] ?? 0), (int) ($counts['eval'] ?? 0)];
 
-    return [(int) ($counts['evalsha'] ?? 0), (int) ($counts['eval'] ?? 0)];
+    return $withTags ? [...$calls, (int) ($counts['scard'] ?? 0), (int) ($counts['smembers'] ?? 0)] : $calls;
 }
 
 check(getenv('REDIS_PORT') === '16382' && isset($argv[1]), 'Use disposable Redis and pass the Horizon checkout');
@@ -99,7 +101,7 @@ $tags = app(TagRepository::class);
 $watch = app(Stopwatch::class);
 $tags->monitor('publish:watch');
 $pushed = [];
-$app['events']->listen(JobPushed::class, static function (JobPushed $event) use (&$pushed, $dashboard) {
+$app['events']->listen(JobPushed::class, static function (JobPushed $event) use (&$pushed, $dashboard, &$lastPushed) {
     $id = $event->payload->id();
     $q = app('queue')->connection($event->connectionName);
     $r = $q->getConnection();
@@ -107,6 +109,7 @@ $app['events']->listen(JobPushed::class, static function (JobPushed $event) use 
     check($dashboard->hget($id, 'status') === 'pending'
         && $r->llen($key) + $r->zcard("$key:delayed") === 1, 'JobPushed ran before both writes');
     $pushed[] = $id;
+    $lastPushed = $event;
 });
 
 // Warm both the push and the first monitored-tag lookup before measuring.
@@ -156,6 +159,91 @@ foreach (['eager', 'lazy'] as $name) {
 }
 check(count(PublishProbe::$runs) === 8 && count($pushed) === 8 && $metrics->throughputForJob(SecretPublishProbe::class) === 4,
     'Duplicate or missing events');
+
+// Let the producer's backoff expire after a populated monitoring set.
+$tags->stopMonitoring('publish:watch');
+$queue = app('queue')->connection('lazy');
+for ($i = 0; $i < 18; $i++) {
+    $queue->push(new PublishProbe('warm', ['publish:quiet']));
+    $queue->pop()->fire();
+}
+foreach (['untagged', 'immediate', 'delayed'] as $case) {
+    [$sha, $eval, $card, $members] = scripts($meter, true);
+    $id = match ($case) {
+        'untagged' => $queue->push(new PublishProbe('plain')),
+        'immediate' => $queue->push(new PublishProbe('tagged', ['publish:quiet'])),
+        'delayed' => $queue->later(0, new SecretPublishProbe(str_repeat('invoice', 4096), ['publish:late'])),
+    };
+    check(scripts($meter, true) === [$sha + 1, $eval, $card + (int) ($case !== 'untagged'), $members],
+        "Unexpected monitoring commands for $case push");
+    if ($case === 'delayed') {
+        check($lastPushed->payload->id() === $id && ! $tags->jobs('publish:late'), 'Unexpected tag before monitoring');
+        $tags->monitor('publish:late');
+        $app['events']->dispatch($lastPushed);
+        check($tags->jobs('publish:late') === [$id], 'Redispatch reused an empty monitoring result');
+    }
+    $queue->pop()->fire();
+    check(is_numeric($dashboard->zscore('monitored_jobs', $id)) === ($case === 'delayed'),
+        'Completion missed the monitoring change');
+}
+$tags->stopMonitoring('publish:late');
+
+// JobPushed can run later than the push, or after another listener starts monitoring.
+$events = $app['events'];
+$id = $events->defer(static function () use ($queue, $tags) {
+    $id = $queue->push(new PublishProbe('deferred', ['publish:deferred']));
+    $tags->monitor('publish:deferred');
+
+    return $id;
+}, [JobPushed::class]);
+check($tags->jobs('publish:deferred') === [$id], 'Deferred listener reused a stale monitoring result');
+$queue->pop()->fire();
+$tags->stopMonitoring('publish:deferred');
+$listeners = $events->getRawListeners()[JobPushed::class];
+$events->forget(JobPushed::class);
+$events->listen(JobPushed::class, static fn () => $tags->monitor('publish:early'));
+foreach ($listeners as $listener) {
+    $events->listen(JobPushed::class, $listener);
+}
+$id = $queue->push(new PublishProbe('preceding listener', ['publish:early']));
+check($tags->jobs('publish:early') === [$id], 'Earlier listener change was ignored');
+$queue->pop()->fire();
+$events->forget(JobPushed::class);
+foreach ($listeners as $listener) {
+    $events->listen(JobPushed::class, $listener);
+}
+$tags->stopMonitoring('publish:early');
+
+// An extender keeps the original listener name in the dispatcher, but its
+// own work must be visible before the wrapped listener reads the set.
+$app->extend(StoreMonitoredTags::class, static function ($listener) use ($tags) {
+    return new class($listener, $tags) {
+        public function __construct(private StoreMonitoredTags $listener, private TagRepository $tags) {}
+
+        public function handle(JobPushed $event): void
+        {
+            $this->tags->monitor('publish:wrapped');
+            $this->listener->handle($event);
+        }
+    };
+});
+try {
+    $id = $queue->push(new PublishProbe('wrapped', ['publish:wrapped']));
+    check($tags->jobs('publish:wrapped') === [$id], 'Wrapped listener skipped the monitoring lookup');
+    $queue->pop()->fire();
+} finally {
+    $app->forgetExtenders(StoreMonitoredTags::class);
+    $tags->stopMonitoring('publish:wrapped');
+}
+
+// The last successful probe was empty. The next published job must still
+// reach a tag enabled by a different client before this push.
+$meter->sadd("$prefix:dashboard:monitoring", 'publish:new');
+$id = $queue->push(new PublishProbe('newly monitored', ['publish:new']));
+check($tags->jobs('publish:new') === [$id], 'Monitoring activation lost after an empty probe');
+$queue->pop()->fire();
+$tags->stopMonitoring('publish:new');
+$tags->monitor('publish:watch');
 
 // Even later(0) enters the sorted set. Check absolute scores against the
 // producer clock and reserve on the exact second the job becomes eligible.

@@ -25,9 +25,10 @@ function cpu(): int
 function counters(Redis $client): array
 {
     $info = $client->rawCommand('INFO', 'commandstats');
-    preg_match_all('/^cmdstat_(evalsha|eval|set):calls=(\d+),/m', $info, $matches);
+    preg_match_all('/^cmdstat_(evalsha|eval|set|smembers|scard):calls=(\d+),/m', $info, $matches);
 
-    return array_combine($matches[1], array_map('intval', $matches[2])) + ['set' => 0, 'evalsha' => 0, 'eval' => 0];
+    return array_combine($matches[1], array_map('intval', $matches[2]))
+        + ['set' => 0, 'evalsha' => 0, 'eval' => 0, 'smembers' => 0, 'scard' => 0];
 }
 
 $client = getenv('REDIS_CLIENT');
@@ -39,7 +40,7 @@ $loader = require 'vendor/autoload.php';
 $loader->addPsr4('IdQueue\\', __DIR__.'/../src/');
 require __DIR__.'/RedisMeter.php';
 
-final class ProducerProbe implements ShouldBeEncrypted
+class ProducerProbe implements ShouldBeEncrypted
 {
     public static int $runs = 0;
 
@@ -52,6 +53,16 @@ final class ProducerProbe implements ShouldBeEncrypted
     }
 }
 
+final class TaggedProducerProbe extends ProducerProbe
+{
+    public function tags(): array
+    {
+        return ['inventory:42'];
+    }
+}
+
+$tagged = in_array('--tagged', $argv, true);
+$previous = in_array('--previous', $argv, true);
 $prefix = 'start_'.bin2hex(random_bytes(8));
 foreach ([
     'REDIS_HOST' => '127.0.0.1', 'REDIS_DB' => '0', 'REDIS_PREFIX' => "$prefix:q:", 'HORIZON_PREFIX' => "$prefix:h:",
@@ -72,13 +83,14 @@ foreach (['default', 'horizon'] as $name) {
 verify(config('database.redis.options.prefix') === "$prefix:q:"
     && config('database.redis.horizon.options.prefix') === "$prefix:h:"
     && config('database.redis.client') === $client, 'Unexpected Redis settings');
-config(['id-queue.dashboard' => true, 'id-queue.inline_metrics' => true]);
+config(['id-queue.dashboard' => true, 'id-queue.inline_metrics' => true, 'id-queue.inline_push' => $tagged]);
 $app->register(\IdQueue\ServiceProvider::class);
 $manager = app('redis');
 $admin = new Redis;
 $admin->connect('127.0.0.1', 16382);
 $meter = new RedisMeter('127.0.0.1', 16382);
-$probe = new ProducerProbe(str_repeat('catalog:', 512));
+$type = $tagged ? TaggedProducerProbe::class : ProducerProbe::class;
+$probe = new $type(str_repeat('catalog:', 512));
 $queues = [];
 foreach (['off' => 'old', 'on' => 'new'] as $mode => $name) {
     config(['id-queue.inline_push' => $mode === 'on', "queue.connections.$name" => [
@@ -114,6 +126,10 @@ foreach ([1, 8, 64] as $n) {
             $after = counters($admin);
             $markers = $after['set'] - $before['set'];
             $scripts = $after['evalsha'] - $before['evalsha'];
+            $cards = $after['scard'] - $before['scard'];
+            $members = $after['smembers'] - $before['smembers'];
+            $check = $tagged && $mode === 'on' && ! $previous;
+            verify($cards === ($check ? $n : 0) && $members === ($tagged && ! $check ? $n : 0), 'Wrong monitoring calls');
             verify($after['eval'] === $before['eval'] && $markers === (int) ($mode === 'on')
                 && $scripts === ($mode === 'on' ? $n : 2 * $n), 'Unexpected Redis write counts');
             for ($i = 0; $i < $n; $i++) {
@@ -121,12 +137,12 @@ foreach ([1, 8, 64] as $n) {
             }
             $total += $n;
             verify($queue->size() === 0 && ProducerProbe::$runs === $total
-                && app(MetricsRepository::class)->throughputForJob(ProducerProbe::class) === $total,
+                && app(MetricsRepository::class)->throughputForJob($type) === $total,
                 'Wrong completion count');
             $traffic = $stats['total_bytes'];
             $redisCpu = $stats['cpu_us'];
             echo json_encode(compact('client', 'mode', 'n', 'trial', 'elapsed', 'cpu', 'peak', 'traffic',
-                'redisCpu', 'markers', 'scripts'), JSON_THROW_ON_ERROR).PHP_EOL;
+                'redisCpu', 'markers', 'scripts', 'tagged', 'previous', 'members', 'cards'), JSON_THROW_ON_ERROR).PHP_EOL;
         }
     }
 }

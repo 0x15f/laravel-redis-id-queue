@@ -103,11 +103,22 @@ final class ServiceProvider extends Provider
             throw new InvalidArgumentException('ID_QUEUE_INLINE_PUSH must be true or false.');
         }
 
+        $inlineTags = false;
         if (class_exists(\Laravel\Horizon\Repositories\RedisJobRepository::class)) {
             $this->app->bind(\Laravel\Horizon\Listeners\MarshalFailedEvent::class, HorizonFailure::class);
         }
         if (config('id-queue.dashboard') && class_exists(\Laravel\Horizon\Repositories\RedisJobRepository::class)) {
             if (config('id-queue.dashboard') === true) {
+                $pushed = \Laravel\Horizon\Listeners\StoreMonitoredTags::class;
+                if (config('id-queue.inline_push') && ! $this->app->bound($pushed) && class_exists($pushed)) {
+                    $file = (new \ReflectionClass($pushed))->getFileName();
+                    if ($file && is_readable($file)
+                        && hash_file('sha256', $file) === 'db6c369aad894b1a1b28acb6e7e22a98e650e4ab863f89570ecffbf2137ed3b8') {
+                        $this->app->bind($pushed, InlinePushTags::class);
+                        $inlineTags = true;
+                    }
+                }
+
                 $metrics = \Laravel\Horizon\Listeners\UpdateJobMetrics::class;
                 $useMetrics = ! $this->app->bound($metrics)
                     && ! method_exists(\Laravel\Horizon\Repositories\RedisMetricsRepository::class, 'incrementQueueAndJob');
@@ -164,7 +175,9 @@ final class ServiceProvider extends Provider
         }
 
         foreach (['redis-id', 'horizon-id'] as $driver) {
-            $queues->addConnector($driver, fn () => new class implements ConnectorInterface {
+            $queues->addConnector($driver, fn () => new class($inlineTags) implements ConnectorInterface {
+                public function __construct(private bool $inlineTags) {}
+
                 public function connect(array $config)
                 {
                     if ($config['driver'] === 'horizon-id' && ! class_exists(\Laravel\Horizon\JobPayload::class)) {
@@ -207,7 +220,7 @@ final class ServiceProvider extends Provider
                     if (config('id-queue.inline_push', false) === true
                         && $config['driver'] === 'horizon-id' && config('id-queue.dashboard') === true
                         && ! Framework::isCluster($transport)) {
-                        $queue->enableInlinePush();
+                        $queue->enableInlinePush($this->inlineTags);
                     }
                     $queue->setConfig($config);
 

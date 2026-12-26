@@ -15,12 +15,19 @@ def plan():
                     yield client, n, trial, mode
 
 
-def summarize(raw, csv_path):
+def summarize(raw, csv_path, tagged=None):
     groups = defaultdict(list)
     jobs = 0
     with open(raw) as source:
         for case, row in zip(plan(), map(json.loads, source), strict=True):
             client, n, trial, mode = case
+            if tagged:
+                inline = tagged == 'current' and mode == 'on'
+                if (row['tagged'] is not True or row['previous'] != (tagged == 'previous')
+                        or (row['cards'], row['members']) != ((n, 0) if inline else (0, n))):
+                    raise ValueError(f'Unexpected tag lookup for {case}')
+            elif row.get('tagged'):
+                raise ValueError('Select --tagged for tagged job measurements')
             if (tuple(row[k] for k in ('client', 'n', 'trial', 'mode')) != case
                     or row['markers'] != int(mode == 'on') or row['scripts'] != (n if mode == 'on' else 2*n)
                     or min(row[k] for k in ('cpu', 'redisCpu', 'peak', 'traffic', 'elapsed')) <= 0):
@@ -41,5 +48,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('raw')
     parser.add_argument('csv')
+    parser.add_argument('--tagged', choices=['previous', 'current'])
     args = parser.parse_args()
-    summarize(args.raw, args.csv)
+    summarize(args.raw, args.csv, args.tagged)

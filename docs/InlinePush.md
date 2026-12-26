@@ -14,7 +14,8 @@ Leave it off when a client can switch databases, credentials, tenants or endpoin
 
 1. The standard Horizon pending listener prepares the history write. The driver stages it only for that event's payload and only while dispatch runs synchronously.
 2. On first use the Horizon client sets a random `<horizon prefix>idq:inline:<32 hex digits>` key with a 120-second expiry. It contains the value `1`. The driver caches the key for 110 seconds per client. Plan for roughly two minutes of keys if every request opens a new client.
-3. A queue-side script checks the marker before any writes. It receives the compressed or raw frame once, records pending history, then inserts the queue entry. The two records have independent lifetimes. Removing the history cannot remove a queued job. Once warm, this takes one enqueue script instead of two. Other commands such as tag lookups can still run.
+3. A queue-side script checks the marker before any writes. It receives the compressed or raw frame once, records pending history, then inserts the queue entry. The two records have independent lifetimes. Removing the history cannot remove a queued job. Once warm, this takes one enqueue script instead of two.
+4. For eligible tagged jobs the same script can [check whether the monitoring set is empty](PushTags.md). The stock tag listener can use that result immediately. Jobs with no tags skip the check. A populated set still needs Horizon’s regular lookup.
 
 Cluster, raw pushes, custom delay classes, receipt-backed publication, frames over 1 MiB, alternate event dispatchers, custom pending listeners and unsupported listener versions use the regular path. The optimization checks the exact Horizon 5.52.0 `StoreJob` implementation. A listener upgrade can turn it off automatically. The separate `ID_QUEUE_REUSE_PENDING` option can still apply to ordinary pushes.
 
