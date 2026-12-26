@@ -30,6 +30,16 @@ final class InlinePush
     private array $keys;
     private array $args;
 
+    public static function supportsDelay(mixed $delay): bool
+    {
+        // A custom clock or interval can run application code in availableAt()
+        // that expects the pending write to have already happened.
+        return $delay === null || is_int($delay) || (is_object($delay) && in_array($delay::class, [
+            \DateTime::class, \DateTimeImmutable::class, \DateInterval::class,
+            \Illuminate\Support\Carbon::class, \Carbon\Carbon::class, \Carbon\CarbonImmutable::class,
+        ], true));
+    }
+
     public static function eligible(Container $app): bool
     {
         $events = $app['events'];
@@ -172,7 +182,7 @@ final class InlinePush
 
     /** Return -1 only when the ordinary queue insertion still needs to run. */
     public function insert(Connection $redis, string $push, array $keys, string $id, string $body,
-        int|string $initial, int $flags): int
+        int|string $initial, int $flags, ?int $availableAt = null): int
     {
         try {
             $extra = $this->keys($redis);
@@ -184,9 +194,15 @@ final class InlinePush
                     ."local function push(KEYS, ARGV)\n".$push."\nend\n".<<<'LUA'
 if redis.pcall('exists', KEYS[9]) ~= 1 then return -1 end
 pending({unpack(KEYS, 6, 8)}, ARGV)
-return push({unpack(KEYS, 1, 5)}, {ARGV[11], ARGV[6], ARGV[12], '', ARGV[13]})
+return push({unpack(KEYS, 1, 5)}, {ARGV[11], ARGV[6], ARGV[12], ARGV[14] or '', ARGV[13]})
 LUA;
-                $result = PendingFrame::push($redis, $combined, $keys, $extra, [...$this->args, $id, $initial, $flags]);
+                $args = [...$this->args, $id, $initial, $flags];
+                // Omit only for immediate jobs. A zero score still belongs
+                // in the delayed set and must fire the migration event.
+                if ($availableAt !== null) {
+                    $args[] = (string) $availableAt;
+                }
+                $result = PendingFrame::push($redis, $combined, $keys, $extra, $args);
                 if ($result !== -1) {
                     return $result;
                 }

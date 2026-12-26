@@ -88,9 +88,10 @@ function rejectUnderPressure(Redis $admin, callable $action): void
 config(['queue.connections.inline' => ['driver' => 'horizon-id', 'connection' => 'default', 'queue' => 'inline']]);
 $inline = app('queue')->connection('inline');
 $key = $inline->getQueue(null);
-$drain = static function (string $id) use ($inline, $redis, $dashboard, $key): void {
-    $member = $redis->lindex($key, 0);
-    check($redis->llen($key) === 1 && $redis->hlen("$key:bodies") === 1 && $redis->llen("$key:notify") === 1
+$drain = static function (string $id, bool $delayed = false) use ($inline, $redis, $dashboard, $key): void {
+    $member = $delayed ? $redis->zrange("$key:delayed", 0, 0)[0] : $redis->lindex($key, 0);
+    check($redis->llen($key) === (int) ! $delayed && $redis->zcard("$key:delayed") === (int) $delayed
+        && $redis->hlen("$key:bodies") === 1 && $redis->llen("$key:notify") === (int) ! $delayed
         && $dashboard->hget($id, 'status') === 'pending'
         && $dashboard->hget($id, 'payload') === $redis->hget("$key:bodies", $member), 'Missing or duplicate publication');
     $job = $inline->pop();
@@ -101,6 +102,7 @@ $drain = static function (string $id) use ($inline, $redis, $dashboard, $key): v
 foreach (['cold', 'warm'] as $phase) {
     $recent = $dashboard->zcard('recent_jobs');
     rejectUnderPressure($admin, fn () => $inline->push(new PressureProbe));
+    rejectUnderPressure($admin, fn () => $inline->later(10, new PressureProbe));
     check(! $inline->size() && ! $redis->hlen("$key:bodies") && ! $redis->hlen("$key:attempts")
         && ! $redis->llen("$key:notify") && ! $dashboard->zcard('pending_jobs')
         && $dashboard->zcard('recent_jobs') === $recent, "Rejected $phase push left a partial write");
@@ -110,6 +112,7 @@ foreach (['cold', 'warm'] as $phase) {
         $dashboard = app('redis')->connection('horizon');
     }
     $drain($inline->push(new PressureProbe));
+    $drain($inline->later(0, new PressureProbe), true);
     check(count($admin->keys("$prefix:horizon:idq:inline:*")) === 1, 'Expected one live marker after recovery');
 }
 echo "PASS $client inline push under cold and warm memory pressure\n";
@@ -117,11 +120,13 @@ echo "PASS $client inline push under cold and warm memory pressure\n";
 // Both writes are legal separately. Exercise a denied proof SET and then
 // selectors that reject the combined EVAL key list before the script runs.
 $jobs = app(JobRepository::class);
-$writes = '+eval +evalsha +hexists +hset +hsetnx +zadd +expireat +llen +rpush +exists';
-foreach ([
+$writes = '+eval +evalsha +hexists +hset +hsetnx +zadd +zcard +expireat +llen +rpush +exists';
+$policies = [
     'proof' => ["~$prefix:*", ...explode(' ', $writes)],
     'combined' => ["($writes +set ~$prefix:horizon:*)", "($writes ~$prefix:queue:*)"],
-] as $case => $rules) {
+];
+foreach ([['proof', false], ['combined', false], ['proof', true], ['combined', true]] as [$case, $delayed]) {
+    $rules = $policies[$case];
     $user = 'inline-'.bin2hex(random_bytes(8));
     $password = bin2hex(random_bytes(32));
     check((bool) $admin->rawCommand('ACL', 'SETUSER', $user, 'reset', 'on', '>'.$password,
@@ -143,13 +148,13 @@ foreach ([
             return (int) ($matches[1] ?? 0);
         };
         $before = $denials();
-        $id = $restricted->push(new PressureProbe);
+        $id = $delayed ? $restricted->later(0, new PressureProbe) : $restricted->push(new PressureProbe);
         check($denials() > $before, "Expected a rejected $case request");
     } finally {
         $app->instance(JobRepository::class, $jobs);
         $admin->rawCommand('ACL', 'DELUSER', $user);
     }
-    $drain($id);
+    $drain($id, $delayed);
 }
 config(['id-queue.inline_push' => false]);
 echo "PASS $client inline push permissions and one-time fallback\n";

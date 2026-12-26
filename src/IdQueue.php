@@ -363,7 +363,7 @@ final class IdQueue extends RedisQueue
                 ?? new DashboardPayload($prepared, $this->getConnectionName(), $name, $body, $job === null);
             if (! $publishFirst) {
                 $pending = $event->payload;
-                if ($this->inlinePush && $delay === null && is_object($job)
+                if ($this->inlinePush && is_object($job) && InlinePush::supportsDelay($delay)
                     && strlen($body) <= 1048576 && $this->connection === config('horizon.use', 'default')
                     && InlinePush::eligible($this->container)) {
                     $inline = InlinePush::capture($pending, fn () => $this->event($name, $event));

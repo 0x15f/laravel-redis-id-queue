@@ -2,7 +2,7 @@
 
 Run the commands from the repository root in one Bash session. The [recorded results](BENCHMARK.md) can be rebuilt offline with Python 3.10+ and its standard library. A fresh run also needs PHP, Testbench and isolated Redis instances.
 
-The [delayed job comparison](docs/MigrationWindow.md#reproduce) measures repeated transfers during reservation. It includes separate runs for retries, plain Redis queues and all four combinations of frame reuse and deferred Horizon events.
+The [delayed push comparison](docs/DelayedPush.md#reproduce) checks enqueue script counts, scheduling and Horizon storage for plain and encrypted jobs. The [migration window comparison](docs/MigrationWindow.md#reproduce) measures repeated transfers during reservation. It includes separate runs for retries, plain Redis queues and all four combinations of frame reuse and deferred Horizon events.
 
 The [Laravel dispatch benchmark](docs/LazyDispatch.md#reproduce) compares eager and deferred event payloads, including listeners that read the entire string. The [combined enqueue benchmark](docs/InlinePush.md#reproduce) separates warmed producers from the first 1, 8 and 64 pushes on a new Horizon client. It checks script counts, independent queue and Horizon storage, job execution and metrics for both clients.
 

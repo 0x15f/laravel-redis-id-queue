@@ -149,9 +149,9 @@ def plan(args):
                         yield client, kind, size, count, encrypted, repeat, version, monitored
 
 
-def prepare(source, target, version, sources):
+def prepare(source, target, version, sources, *, fingerprints=None):
     script, digest = performance.snapshot(source, target)
-    if digest != sources[version]:
+    if digest != (sources if fingerprints is None else fingerprints)[version]:
         raise ValueError('Unexpected source for ' + version)
     subprocess.run(['patch', '--batch', '-p0', '-i', performance.HERE / 'memory.patch'],
                    cwd=script.parent, check=True)

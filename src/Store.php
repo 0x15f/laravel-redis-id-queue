@@ -99,7 +99,7 @@ LUA;
         $flags = (int) $this->mirrorBodies | ($this->notify ? 0 : 2);
         $added = -1;
         if ($inline !== null) {
-            $added = $inline->insert($this->redis, self::PUSH, $keys, $id, $body, $initial, $flags);
+            $added = $inline->insert($this->redis, self::PUSH, $keys, $id, $body, $initial, $flags, $availableAt);
         } elseif ($source !== null) {
             $added = PendingFrame::push($this->redis, self::PUSH, $keys, $source, [
                 $id, sha1($body), $initial, (string) $availableAt, $flags, strlen($body),

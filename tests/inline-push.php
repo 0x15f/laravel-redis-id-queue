@@ -5,6 +5,7 @@ declare(strict_types=1);
 use IdQueue\Codec;
 use IdQueue\Metadata;
 use Illuminate\Contracts\Queue\ShouldBeEncrypted;
+use Illuminate\Support\Carbon;
 use Laravel\Horizon\Contracts\MetricsRepository;
 use Laravel\Horizon\Contracts\TagRepository;
 use Laravel\Horizon\Events\JobPending;
@@ -78,6 +79,8 @@ check(config('database.redis.options.prefix') === "$prefix:queue:"
 $base = ['driver' => 'horizon-id', 'connection' => 'default', 'codec' => 'zstd', 'compress_encrypted' => true];
 config([
     'id-queue.dashboard' => true, 'id-queue.inline_push' => true,
+    'database.connections.probe' => ['driver' => 'sqlite', 'database' => ':memory:'],
+    'queue.connections.deferred' => ['queue' => 'deferred', 'after_commit' => true, 'lazy_dispatch' => true] + $base,
     'queue.connections.eager' => ['queue' => 'eager'] + $base,
     'queue.connections.lazy' => [
         'queue' => 'lazy', 'lazy_events' => true, 'compact_metadata' => true, 'pack_encrypted' => true,
@@ -154,16 +157,93 @@ foreach (['eager', 'lazy'] as $name) {
 check(count(PublishProbe::$runs) === 8 && count($pushed) === 8 && $metrics->throughputForJob(SecretPublishProbe::class) === 4,
     'Duplicate or missing events');
 
+// Even later(0) enters the sorted set. Check absolute scores against the
+// producer clock and reserve on the exact second the job becomes eligible.
+$now = Carbon::now()->startOfSecond();
+try {
+    foreach ([
+        [0, 0, 'eager'], [17, 17, 'lazy'],
+        [new DateTime('@'.($now->timestamp + 29)), 29, 'eager'],
+        [new DateInterval('PT41S'), 41, 'lazy'],
+        [$now->copy()->addSeconds(13), 13, 'eager'],
+        [new DateTimeImmutable('@0'), 0, 'eager'],
+    ] as [$delay, $seconds, $name]) {
+        Carbon::setTestNow($now);
+        $q = app('queue')->connection($name);
+        $r = $q->getConnection();
+        $key = $q->getQueue(null);
+        $probe = $name === 'lazy'
+            ? new SecretPublishProbe(str_repeat("delayed-$seconds\0\xff", 2048))
+            : new PublishProbe("delayed-$seconds");
+        [$sha, $eval] = scripts($meter);
+        $id = $q->later($delay, $probe);
+        check(scripts($meter) === [$sha + 1, $eval], "Expected one warm script for later($seconds)");
+        $members = $r->zrange("$key:delayed", 0, -1);
+        $score = $delay instanceof DateTimeInterface ? $delay->getTimestamp() : $now->timestamp + $seconds;
+        check(count($members) === 1 && (int) $r->zscore("$key:delayed", $members[0]) === $score
+            && ! $r->llen($key) && ! $r->llen("$key:notify"), 'Incorrect schedule or premature wake-up');
+        $frame = $r->hget("$key:bodies", $members[0]);
+        check(end($pushed) === $id && $dashboard->hget($id, 'payload') === $frame
+            && (new Codec('none'))->decode($frame)['delay'] === $seconds, 'Wrong delayed history or payload delay');
+        if ($seconds) {
+            Carbon::setTestNow($now->copy()->addSeconds($seconds - 1));
+            check($q->pop() === null && $dashboard->hget($id, 'status') === 'pending', 'Early reservation');
+        }
+        Carbon::setTestNow($now->copy()->addSeconds($seconds));
+        $job = $q->pop();
+        check($job && $job->getJobId() === $id && $job->attempts() === 1, 'Missing or retried delayed job');
+        $job->fire();
+        check($job->acknowledged && end(PublishProbe::$runs) === $probe->value && ! $q->size()
+            && ! $r->hlen("$key:bodies") && ! $r->hlen("$key:mirror") && ! isset($watch->timers[$id])
+            && $dashboard->hget($id, 'status') === 'completed', 'Incomplete delayed delivery');
+    }
+
+    // Integer delays are relative to publication after commit. DateTime
+    // delays keep their original deadline, regardless of transaction length.
+    $db = app('db')->connection('probe');
+    $q = app('queue')->connection('deferred');
+    $r = $q->getConnection();
+    $key = $q->getQueue(null);
+    foreach ([[null, 0], [30, 42], [$now->copy()->addSeconds(30), 30]] as [$delay, $seconds]) {
+        Carbon::setTestNow($now);
+        $before = count($pushed);
+        $db->beginTransaction();
+        $probe = new SecretPublishProbe(str_repeat('after-commit', 2048));
+        $q->later($delay ?? 30, $probe);
+        check(! $q->size() && count($pushed) === $before && ! $dashboard->zcard('pending_jobs'), 'Early publication');
+        if ($delay === null) {
+            $db->rollBack();
+            check(! $q->size() && count($pushed) === $before && ! $dashboard->zcard('pending_jobs'), 'Rollback leaked a job');
+            continue;
+        }
+        Carbon::setTestNow($now->copy()->addSeconds(12));
+        [$sha, $eval] = scripts($meter);
+        $db->commit();
+        check(scripts($meter) === [$sha + 1, $eval] && count($pushed) === $before + 1, 'Commit used separate writes');
+        $members = $r->zrange("$key:delayed", 0, -1);
+        check(count($members) === 1 && (int) $r->zscore("$key:delayed", $members[0]) === $now->timestamp + $seconds,
+            'Commit changed the deadline');
+        Carbon::setTestNow($now->copy()->addSeconds($seconds));
+        $job = $q->pop();
+        check($job && $job->getJobId() === end($pushed), 'Wrong committed job');
+        $job->fire();
+        check($job->acknowledged && end(PublishProbe::$runs) === $probe->value && ! $q->size(), 'Commit lost the command');
+    }
+} finally {
+    Carbon::setTestNow();
+}
+
 // Each ordinary path warms its own scripts, then writes history and queue separately.
 $queue = app('queue')->connection('eager');
 $r = $queue->getConnection();
 $key = $queue->getQueue(null);
-foreach (['separate', 'receipts', 'oversized', 'delayed', 'raw'] as $case) {
-    $q = in_array($case, ['delayed', 'raw'], true) ? $queue : app('queue')->connection($case);
+$customTime = new class('@0') extends DateTimeImmutable {};
+foreach (['separate', 'receipts', 'oversized', 'custom-time', 'raw'] as $case) {
+    $q = in_array($case, ['custom-time', 'raw'], true) ? $queue : app('queue')->connection($case);
     for ($i = 0; $i < 2; $i++) {
         [$sha, $eval] = scripts($meter);
         $id = match ($case) {
-            'delayed' => $q->later(0, new PublishProbe($case)),
+            'custom-time' => $q->later($customTime, new PublishProbe($case)),
             'oversized' => $q->push(new PublishProbe(str_repeat('x', 1048576))),
             'raw' => $q->pushRaw($raw),
             default => $q->push(new PublishProbe($case)),
@@ -231,6 +311,17 @@ check(! $queue->size() && ! $r->hlen("$key:bodies"), 'Rejected dashboard write s
 
 // A rejected write must not replay the job, strand its body or disturb older work.
 $survivor = $queue->push(new PublishProbe('survivor'));
+$r->set("$key:delayed", 'wrong-type');
+try {
+    $queue->later(7, new PublishProbe('broken-schedule'));
+    throw new LogicException('Expected a schedule type error');
+} catch (Throwable $error) {
+    check(str_contains($error->getMessage(), 'WRONGTYPE'), $error->getMessage());
+} finally {
+    $r->del("$key:delayed");
+}
+check($r->llen($key) === 1 && $r->hlen("$key:bodies") === 1 && $r->hlen("$key:attempts") === 1,
+    'Schedule type error leaked a queue write');
 $r->set("$key:mirror", 'wrong-type');
 try {
     $queue->push(new PublishProbe('reject'));
@@ -252,7 +343,8 @@ check(count($proofs) === 1 && $meter->ttl($proofs[0]) > 0, 'Expected a single ex
 $meter->del($proofs[0]);
 for ($i = 0; $i < 2; $i++) {
     [$sha, $eval] = scripts($meter);
-    $id = $queue->push(new PublishProbe('missing-proof'));
+    $id = $i ? $queue->push(new PublishProbe('missing-proof')) : $queue->later(0, new PublishProbe('missing-proof'));
+    check($r->zcard("$key:delayed") === 1 - $i, 'Proof fallback changed delayed placement');
     if ($i) {
         check(scripts($meter) === [$sha + 2, $eval], 'Did not back off after missing proof');
     }
@@ -265,7 +357,7 @@ $veto = true;
 $pending = [];
 $app['events']->listen(JobPending::class, static function (JobPending $event) use ($dashboard, $r, $key, &$veto, &$pending) {
     $id = $event->payload->id();
-    check($dashboard->hget($id, 'payload') === $event->payload->frame() && $r->llen($key) === 0,
+    check($dashboard->hget($id, 'payload') === $event->payload->frame() && $r->llen($key) === 0 && ! $r->zcard("$key:delayed"),
         'Pending observer saw a premature enqueue or missing history');
     $pending[] = $id;
     if ($veto) {
@@ -273,17 +365,19 @@ $app['events']->listen(JobPending::class, static function (JobPending $event) us
     }
 });
 $before = count($pushed);
-try {
-    $queue->push(new PublishProbe('veto'));
-    throw new LogicException('Expected listener failure');
-} catch (RuntimeException $error) {
-    check($error->getMessage() === 'Veto', $error->getMessage());
+foreach ([null, 60] as $delay) {
+    try {
+        $delay === null ? $queue->push(new PublishProbe('veto')) : $queue->later($delay, new PublishProbe('veto'));
+        throw new LogicException('Expected listener failure');
+    } catch (RuntimeException $error) {
+        check($error->getMessage() === 'Veto', $error->getMessage());
+    }
 }
-check(count($pending) === 1 && count($pushed) === $before && ! $queue->size() && ! $r->hlen("$key:bodies"),
+check(count($pending) === 2 && count($pushed) === $before && ! $queue->size() && ! $r->hlen("$key:bodies"),
     'Listener failure still published a job');
 $veto = false;
 $id = $queue->push(new PublishProbe('allowed'));
-check(count($pending) === 2 && end($pending) === $id && end($pushed) === $id, 'Missing fallback events');
+check(count($pending) === 3 && end($pending) === $id && end($pushed) === $id, 'Missing fallback events');
 $queue->pop()->fire();
 check(! $queue->size() && end(PublishProbe::$runs) === 'allowed', 'Fallback job failed');
 echo 'PASS '.getenv('REDIS_CLIENT')." inline push, queue ownership, observer order and fallbacks\n";

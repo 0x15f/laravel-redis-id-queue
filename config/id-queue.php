@@ -17,7 +17,7 @@ return [
     // Keep up to 1 MiB of encoded delayed jobs for subsequent Horizon polls.
     'migration_window' => env('ID_QUEUE_MIGRATION_WINDOW', false),
     'reuse_pending' => env('ID_QUEUE_REUSE_PENDING', false),
-    // Send one frame for eligible immediate Horizon and queue writes.
+    // Send one frame for eligible immediate or delayed Horizon and queue writes.
     'inline_push' => env('ID_QUEUE_INLINE_PUSH', false),
     'mirror_bodies' => env('ID_QUEUE_MIRROR_BODIES', false),
     'sparse_attempts' => env('ID_QUEUE_SPARSE_ATTEMPTS', false),

@@ -4,7 +4,7 @@ On warmed connections, enabling `ID_QUEUE_INLINE_PUSH` increased median dispatch
 
 ## When to enable it
 
-Try `ID_QUEUE_INLINE_PUSH=true` on a producer that sends many immediate jobs per Horizon client. Use `horizon-id`, compact dashboard storage and one stable standalone Redis database for both connections. Horizon's `use` must name the queue's Redis connection. Use identical credentials and permissions for both prefixes. Keep `noeviction` and leave room for the backlog, pending history and temporary keys.
+Try `ID_QUEUE_INLINE_PUSH=true` on a producer that sends many immediate or [delayed jobs](DelayedPush.md) per Horizon client. Use `horizon-id`, compact dashboard storage and one stable standalone Redis database for both connections. Horizon's `use` must name the queue's Redis connection. Use identical credentials and permissions for both prefixes. Keep `noeviction` and leave room for the backlog, pending history and temporary keys.
 
 Rebuild cached configuration and restart long-lived producers. Compare dispatch latency, Redis CPU, memory and pending counts against producers with the flag off. To roll back, unset the flag and repeat the configuration and restart steps. This option changes no job class, payload format, reader requirement or queue key. It works with encrypted jobs. [IQ4 metadata](Metadata.md) and [encrypted packing](Encryption.md#pack-encrypted-commands) are separate writer changes that require upgrading readers first.
 
@@ -16,7 +16,7 @@ Leave it off when a client can switch databases, credentials, tenants or endpoin
 2. On first use the Horizon client sets a random `<horizon prefix>idq:inline:<32 hex digits>` key with a 120-second expiry. It contains the value `1`. The driver caches the key for 110 seconds per client. Plan for roughly two minutes of keys if every request opens a new client.
 3. A queue-side script checks the marker before any writes. It receives the compressed or raw frame once, records pending history, then inserts the queue entry. The two records have independent lifetimes. Removing the history cannot remove a queued job. Once warm, this takes one enqueue script instead of two. Other commands such as tag lookups can still run.
 
-Cluster, delayed and raw pushes, receipt-backed publication, frames over 1 MiB, alternate event dispatchers, custom pending listeners and unsupported listener versions use the regular path. The optimization checks the exact Horizon 5.52.0 `StoreJob` implementation. A listener upgrade can turn it off automatically. The separate `ID_QUEUE_REUSE_PENDING` option can still apply to ordinary pushes.
+Cluster, raw pushes, custom delay classes, receipt-backed publication, frames over 1 MiB, alternate event dispatchers, custom pending listeners and unsupported listener versions use the regular path. The optimization checks the exact Horizon 5.52.0 `StoreJob` implementation. A listener upgrade can turn it off automatically. The separate `ID_QUEUE_REUSE_PENDING` option can still apply to ordinary pushes.
 
 If the marker is missing or its creation is denied by ACL, the driver can issue the two writes separately. It also recognizes a key permission rejection before the combined script starts. **Redis script errors do not roll back earlier writes.** A queue failure can leave pending history, and a disconnect can leave the outcome unknown. The driver does not replay the script on ambiguous failures. Keep handlers idempotent and monitor stale pending records. This option provides no exactly-once guarantee.
 
