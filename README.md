@@ -27,7 +27,7 @@ Small jobs containing only a model ID can use **more Redis memory** because of t
 
 **Large jobs on PHP 8.4+** can [defer Horizon event JSON](docs/Worker.md) when listeners only read metadata. Leave this off if listeners routinely inspect the full JSON or cast payload objects to arrays. The Redis data format stays the same.
 
-See [CPU, memory and traffic by workload](docs/Redis.md), [compression thresholds for small jobs](docs/Thresholds.md) and the [validation report](docs/Validation.md) for migration and failover coverage.
+See [worker CPU and memory](docs/Reservations.md), [full-job traffic with a replica](docs/Replication.md), [compression thresholds for small jobs](docs/Thresholds.md) and the [validation report](docs/Validation.md) for migration and failover coverage.
 
 ## Requirements
 

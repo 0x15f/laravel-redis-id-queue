@@ -18,13 +18,13 @@
 +    ('horizon-id', False, 100, False, 'catalog', 4096),
 @@ -33 +30,0 @@
 -    ('horizon-id', True, 1, True, 'catalog', 4096),
-@@ -87 +84,5 @@
+@@ -88 +85,5 @@
 -            groups.setdefault((row['transport'], *case), {}).setdefault(row['variant'], []).append(bench.measure(row))
 +            groups.setdefault((row['transport'], *case), {}).setdefault(row['variant'], []).append({
 +                **bench.measure(row), 'drain_extra_B': row['drain']['php_extra_bytes'],
 +                'drain_redis_us': row['drain']['redis']['cpu_us'] / row['n'],
 +                'drain_php_us': row['drain']['php_cpu_us'] / row['n'],
 +            })
-@@ -96 +97 @@
+@@ -105 +106 @@
 -            for metric in ('jobs_s', 'php_us', 'redis_us', 'php_extra_B', 'queue_B', 'drain_B', 'resp_B',
 +            for metric in ('drain_extra_B', 'drain_redis_us', 'drain_php_us', 'jobs_s', 'php_us', 'redis_us', 'php_extra_B', 'queue_B', 'drain_B', 'resp_B',

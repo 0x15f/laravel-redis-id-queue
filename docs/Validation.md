@@ -2,6 +2,10 @@
 
 These checks used disposable Redis instances, synthetic jobs and clean Laravel applications. They establish compatibility for the combinations below. Production traffic, network topology and failover policies can give different results.
 
+## Reusing a migrated job
+
+The [worker report](Reservations.md) describes checks on listener edits, key rotation, competing consumers, cluster promotion and memory pressure. The [replication test](Replication.md) verifies completed IDs and binary history on a replica using the earlier 1cdf5da build. Only the worker comparison includes the latest decode changes.
+
 ## Deferred Horizon events and IQ3 memory
 
 The [worker comparison](Worker.md) used the opt-in event setting, independently of IQ3. The full disposable suite ran on PHP 8.3.38 with Laravel 12.78 and PHP 8.4.29 with Laravel 13.48 and 13.49, using Horizon 5.52. Each ran PhpRedis and Predis. The [event tests](../tests/events.php) exercise both PHP runtimes. They cover payload mutation, object and JSON serialization, exact JSON bytes, retries and ordered event delivery to a listener that retains payloads. The [packed cases](../tests/transparent.php) enable both settings.

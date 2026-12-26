@@ -263,21 +263,29 @@ final class IdQueue extends RedisQueue
         return $this->readLegacy ? $this->popEither($queue, $index) : $this->popId($queue, $index);
     }
 
-    private function publishMigration(string $name, array &$due): void
+    private function publishMigration(string $name, array &$due, bool $canReuse): ?\Closure
     {
         if (! $this->horizon || ! $due) {
-            return;
+            return null;
         }
 
         // JobsMigrated normally decodes every JSON string. We already have
         // the arrays and need JSON only for listeners using the raw value.
         $migration = new JobsMigrated([]);
+        $reuse = null;
         // Release each wire frame before building its Horizon JSON.
         for ($i = 0, $count = count($due); $i < $count; $i++) {
             try {
                 $payload = new JobPayload('{}');
-                $payload->decoded = $this->codec->decode($due[$i][0]);
-                $payload->decoded['attempts'] = (int) $due[$i][1];
+                if ($i === 0 && $canReuse) {
+                    [$payload->decoded, $reuse] = $this->codec->decodeMigrating($due[$i][0]);
+                } else {
+                    $payload->decoded = $this->codec->decode($due[$i][0]);
+                }
+                $attempts = (int) $due[$i][1];
+                if (($payload->decoded['attempts'] ?? null) !== $attempts) {
+                    $payload->decoded['attempts'] = $attempts;
+                }
                 unset($due[$i]);
                 $flags = JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE;
                 $snapshot = $this->lazyEvents ? EventJson::capture($payload->decoded, $flags) : null;
@@ -289,10 +297,15 @@ final class IdQueue extends RedisQueue
                 }
             } catch (Throwable $error) {
                 // A corrupt body will be quarantined on reservation.
+                if ($i === 0) {
+                    $reuse = null;
+                }
                 report($error);
             }
         }
         $this->event($name, $migration);
+
+        return $reuse;
     }
 
     private function popId($queue, $index)
@@ -307,9 +320,14 @@ final class IdQueue extends RedisQueue
         );
         if (isset($item['migrated'])) {
             $first = $item['first'] ?? null;
-            $this->publishMigration($name, $item['migrated']);
+            $reuse = $this->publishMigration($name, $item['migrated'], $first !== null);
             unset($item);
             $item = $store->reserve($token, $this->currentTime() + $this->retryAfter, $first);
+            // Another worker may have won the first reservation. Discard
+            // the snapshot before blocking or decoding a different frame.
+            if ($item === null || $item[1] !== $first) {
+                unset($reuse);
+            }
             unset($first);
         }
 
@@ -332,7 +350,9 @@ final class IdQueue extends RedisQueue
         [$id, $body, $attempts] = $item;
         unset($item);
         try {
-            $value = $store->decode($this->codec, $id, $token, $body);
+            $value = isset($reuse) ? $reuse() : null;
+            unset($reuse);
+            $value ??= $store->decode($this->codec, $id, $token, $body);
             unset($body);
             $value['attempts'] = (int) $attempts;
         } catch (\UnexpectedValueException|\LengthException $error) {

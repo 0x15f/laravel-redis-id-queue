@@ -73,7 +73,8 @@ def run(args):
             print(repeat, client, case, label, flush=True)
 
 
-def summarize(args):
+def summarize(args, include_worker=False):
+    worker_metrics = ('worker_php_us', 'worker_redis_us', 'worker_extra_B', 'worker_jobs_s') if include_worker else ()
     groups, hashes, setups = {}, {label: set() for label in VERSIONS}, set()
     with args.raw.open() as f:
         for expected, row in zip(plan(), map(json.loads, f), strict=True):
@@ -85,6 +86,14 @@ def summarize(args):
             hashes[row['variant']].add(row['source_sha256'])
             setups.add((row['cpu'], row['n']))
             groups.setdefault((row['transport'], *case), {}).setdefault(row['variant'], []).append(bench.measure(row))
+            if include_worker:
+                drain = row['drain']
+                groups[(row['transport'], *case)][row['variant']][-1].update(
+                    worker_php_us=drain['php_cpu_us'] / row['n'],
+                    worker_redis_us=drain['redis']['cpu_us'] / row['n'],
+                    worker_extra_B=drain['php_extra_bytes'],
+                    worker_jobs_s=row['n'] * 1e6 / drain['elapsed_us'],
+                )
     if len(setups) != 1 or any(len(g) != 1 for g in hashes.values()):
         raise ValueError('Changed source, CPU or sample size')
     if any(hashes[k] != {v} for k, v in REFERENCES.items()):
@@ -94,7 +103,7 @@ def summarize(args):
         for label, samples in versions.items():
             row = dict(zip(('transport', *FIELDS), key), variant=label, jobs=len(samples) * next(iter(setups))[1])
             for metric in ('jobs_s', 'php_us', 'redis_us', 'php_extra_B', 'queue_B', 'drain_B', 'resp_B',
-                           'full_cpu_us', 'redis_queued_B', 'redis_retained_B'):
+                           'full_cpu_us', 'redis_queued_B', 'redis_retained_B', *worker_metrics):
                 row[metric] = round(median(s[metric] for s in samples), 3)
                 if metric.startswith('redis_') and metric.endswith('_B'):
                     continue  # Server-wide memory deltas can be negative after cleanup.

@@ -250,7 +250,7 @@ final class Codec
         return hash_final($crc, true);
     }
 
-    private function restoreEncrypted(array $payload, string $codec): array
+    private function restoreEncrypted(array $payload, string $codec, ?Encrypter &$cipher): array
     {
         if (($payload['job'] ?? null) !== 'Illuminate\Queue\CallQueuedHandler@call'
             || ! is_string($payload['data']['command'] ?? null) || $codec === 'none') {
@@ -291,6 +291,58 @@ final class Codec
 
     public function decode(#[\SensitiveParameter] string $bytes): array
     {
+        return $this->decodeFrame($bytes);
+    }
+
+    /**
+     * Keep a private copy-on-write snapshot for one immediate reservation.
+     * A listener may edit the event, rotate keys or switch tenants before
+     * Redis picks the next job. Never carry this snapshot across polls.
+     *
+     * @internal
+     * @return array{array, ?\Closure}
+     */
+    public function decodeMigrating(#[\SensitiveParameter] string $bytes): array
+    {
+        $payload = $this->decodeFrame($bytes, $cipher);
+        // Tiny, uncompressed jobs cost less to decode again than to inspect
+        // each field and retain a second snapshot through the listener.
+        if (($bytes[3] === "\x00" && strlen($bytes) < 4096) || self::hasReferences($payload)) {
+            return [$payload, null];
+        }
+
+        if ($cipher === null) {
+            return [$payload, static fn () => $payload];
+        }
+        if ($cipher::class !== \Illuminate\Encryption\Encrypter::class) {
+            return [$payload, null];
+        }
+
+        $keys = $cipher->getAllKeys();
+        foreach ($keys as $index => $key) {
+            if (! is_string($key) || \ReflectionReference::fromArrayElement($keys, $index)) {
+                return [$payload, null];
+            }
+        }
+
+        return [$payload, static fn () => app(Encrypter::class) === $cipher && $cipher->getAllKeys() === $keys
+            ? $payload : null];
+    }
+
+    private static function hasReferences(array $payload): bool
+    {
+        foreach ($payload as $key => $value) {
+            if (\ReflectionReference::fromArrayElement($payload, $key)
+                || (is_array($value) && self::hasReferences($value))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function decodeFrame(#[\SensitiveParameter] string $bytes, ?Encrypter &$cipher = null): array
+    {
         $codec = self::compression($bytes);
         ['size' => $size, 'crc' => $crc] = unpack('Nsize/Ncrc', $bytes, 4);
 
@@ -306,6 +358,8 @@ final class Codec
             'lz4' => $this->lz4Decompress($body, $size),
             'none' => $body,
         };
+        // Drop the compressed slice before unserialize allocates the command.
+        unset($body);
 
         $valid = $packed
             ? self::checksum(substr($bytes, 0, 8), $raw) === substr($bytes, 8, 4)
@@ -316,6 +370,7 @@ final class Codec
 
         // The serialized job command stays opaque until Laravel handles it.
         $payload = @unserialize($raw, ['allowed_classes' => false, 'max_depth' => self::DEPTH]);
+        unset($raw);
 
         if (! is_array($payload)) {
             throw new UnexpectedValueException('Invalid serialized queue payload.');
@@ -324,8 +379,6 @@ final class Codec
         self::validate($payload);
 
         if ($sealed) {
-            unset($raw, $body);
-
             if ($packed) {
                 if (($payload['job'] ?? null) !== 'Illuminate\Queue\CallQueuedHandler@call') {
                     throw new UnexpectedValueException('Invalid packed queue handler.');
@@ -338,7 +391,7 @@ final class Codec
                 }
             }
 
-            return $this->restoreEncrypted($payload, $codec);
+            return $this->restoreEncrypted($payload, $codec, $cipher);
         }
 
         return $payload;

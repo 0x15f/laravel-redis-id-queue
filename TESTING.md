@@ -2,7 +2,9 @@
 
 Run the commands from the repository root in one Bash session. The [recorded results](BENCHMARK.md) can be rebuilt offline with Python 3.10+ and its standard library. A fresh run also needs PHP, Testbench and isolated Redis instances.
 
-For the latest comparisons, reproduce the [queue and Horizon measurements](docs/Redis.md#reproduce), [migration with a replica](docs/MigrationCosts.md#reproduce) and [small job threshold tests](docs/Thresholds.md#reproduce). Each report links to its raw samples.
+For the latest comparisons, reproduce [migration payload reuse](docs/Reservations.md#reproduce) and [full-job replication](docs/Replication.md#reproduce). Earlier comparisons cover [queue and Horizon measurements](docs/Redis.md#reproduce), [migration with a replica](docs/MigrationCosts.md#reproduce) and [small job threshold tests](docs/Thresholds.md#reproduce).
+
+If the concurrency test records 400 completions but hangs while waiting for its child processes, try running the test CLI without the gRPC extension. The local PHP 8.4.23 fixture completed the same test with only that extension removed. Keep the application's PHP configuration unchanged.
 
 For the 0.3 rollout, see the [validation report](docs/Validation.md), [encrypted benchmarks](docs/EncryptedBenchmarks.md), [worker crash test](docs/Soak.md) and [memory pressure checks](docs/Pressure.md). Run pressure and failover tests on isolated disposable infrastructure. The commands below reproduce the original dashboard matrix.
 

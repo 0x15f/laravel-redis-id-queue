@@ -24,19 +24,19 @@
 @@ -71 +69 @@
 -            row.update(variant=label, source_sha256=digest, cpu=args.cpu)
 +            row.update(lazy_events=label == "candidate", variant=label, source_sha256=digest, cpu=args.cpu)
-@@ -84,0 +83,2 @@
+@@ -85,0 +84,2 @@
 +            if row['lazy_events'] is not (row['variant'] == 'candidate'):
 +                raise ValueError('Wrong event configuration')
-@@ -87 +87,4 @@
+@@ -88 +88,4 @@
 -            groups.setdefault((row['transport'], *case), {}).setdefault(row['variant'], []).append(bench.measure(row))
 +            groups.setdefault((row['transport'], *case), {}).setdefault(row['variant'], []).append({
 +                **bench.measure(row), 'drain_extra_B': row['drain']['php_extra_bytes'],
 +                'drain_php_us': row['drain']['php_cpu_us'] / row['n'],
 +            })
-@@ -96 +99 @@
+@@ -105 +108 @@
 -            for metric in ('jobs_s', 'php_us', 'redis_us', 'php_extra_B', 'queue_B', 'drain_B', 'resp_B',
 +            for metric in ('drain_extra_B', 'drain_php_us', 'jobs_s', 'php_us', 'redis_us', 'php_extra_B', 'queue_B', 'drain_B', 'resp_B',
-@@ -123,0 +127,3 @@
+@@ -132,0 +136,3 @@
 +        subprocess.run(['php', '-r', 'exit(PHP_VERSION_ID >= 80400 ? 0 : 1);'], check=True)
 +        if not (args.candidate / 'src/EventJson.php').exists():
 +            raise ValueError('Candidate must support deferred events')

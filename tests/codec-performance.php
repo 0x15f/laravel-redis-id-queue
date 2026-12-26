@@ -10,6 +10,7 @@ use Illuminate\Encryption\Encrypter;
 
 require ($argv[1] ?? throw new InvalidArgumentException('Pass the path to the Horizon checkout.')).'/vendor/autoload.php';
 require_once __DIR__.'/../src/Codec.php';
+require_once __DIR__.'/../src/PackedCommand.php';
 
 function check(bool $ok, string $message): void
 {
@@ -67,6 +68,32 @@ foreach (['zstd', 'lz4'] as $name) {
         throw new RuntimeException('Unauthenticated ciphertext accepted');
     } catch (DecryptException) {
     }
+}
+
+// A listener can mutate a PHP reference through a shallow array copy.
+$alias = 'original';
+$frame = $codec->encode(['first' => &$alias, 'nested' => ['second' => &$alias], 'pad' => str_repeat('z', 8192)]);
+[$migration, $reuse] = $codec->decodeMigrating($frame);
+check($reuse === null, 'Shared references are unsafe across listener calls');
+foreach ([false, true] as $pack) {
+    $codec = new Codec('zstd', 0, true, [], $pack);
+    $payload['data']['command'] = $cipher->encrypt(str_repeat('secret', 8192));
+    $frame = $codec->encode($payload);
+    [$migration, $reuse] = $codec->decodeMigrating($frame);
+    $command = $migration['data']['command'];
+    $migration['data']['command'] = 'edited';
+    check($reuse()['data']['command'] === $command, 'Listener changed the reservation command');
+    $cipher->previousKeys([random_bytes(32)]);
+    check($reuse() === null, 'Previous keys changed during migration');
+    $previous = random_bytes(32);
+    $cipher->previousKeys([&$previous]);
+    check($codec->decodeMigrating($frame)[1] === null, 'Captured a mutable previous key');
+    $cipher->previousKeys([]);
+    $custom = new class($cipher->getKey(), 'aes-256-cbc') extends Encrypter {};
+    Container::getInstance()->instance(Cipher::class, $custom);
+    check($reuse() === null, 'Changed cipher accepted');
+    check($codec->decodeMigrating($frame)[1] === null, 'Cached a custom encrypter result');
+    Container::getInstance()->instance(Cipher::class, $cipher);
 }
 
 $payload['data']['command'] = str_repeat('x', 32 * 1024 * 1024);

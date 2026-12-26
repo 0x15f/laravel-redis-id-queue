@@ -69,6 +69,13 @@ foreach ($client === 'predis' ? [true, false] : [true] as $exceptions) {
             }
         }
 
+        $plain = new Store($redis, $base);
+        $plain->push('no-mirror', 'ready', 0, null);
+        $breakKey(':attempts', fn () => $plain->poll('bad', 100, 0, 10, false));
+        verify($plain->counts() === [1, 0, 0] && (int) $redis->llen("$base:notify") === 1
+            && $plain->reserve('owner', 100) === ['no-mirror', 'ready', 0]
+            && $plain->ack('no-mirror', 'owner'), 'Wrong attempts type consumed an unmirrored job');
+
         $store->push('a', 'job', 0, null);
         foreach ([':notify', ':leases', ':reserved', ':attempts'] as $suffix) {
             $breakKey($suffix, fn () => $store->reserve('lease', 10));

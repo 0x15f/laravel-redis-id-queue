@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Measure app and replica bytes for complete delayed Horizon jobs. Flushes an isolated Redis pair."""
+import argparse
+import csv
+import json
+import os
+import shutil
+import subprocess
+import sys
+from collections import defaultdict
+from pathlib import Path
+from statistics import median
+from tempfile import TemporaryDirectory
+
+sys.dont_write_bytecode = True
+import performance as bench
+
+REFERENCES = {
+    'v0.3.0': '97da9f202e16618da8cf101011f922ff0f3d60575b575ddc1b137882e542f989',
+    '7f55613': '565279d09457649024e385e6c466db27f8c90702328ed98816f429c6c5657d36',
+    '1cdf5da': '6b809399f71b1bbe880c24d6fff99e5b30327eef2aa110e806883ac79f739045',
+}
+PACKED = '1cdf5da-IQ3'
+PHASES = ('enqueue', 'drain', 'dashboard')
+JOBS = 100
+
+
+def plan():
+    for kind, size in [('catalog', 256), ('catalog', 65536), ('mixed', 65536)]:
+        for encrypted in (False, True):
+            versions = list(REFERENCES) + ([PACKED] if encrypted else [])
+            for i in range(len(versions)):
+                for version in versions[i:] + versions[:i]:
+                    yield kind, size, encrypted, i + 1, version
+
+
+def prepare(source, path, expected):
+    script, digest = bench.snapshot(source, path)
+    if digest != expected:
+        raise ValueError('Unexpected source fingerprint')
+    subprocess.run(['patch', '--batch', '-p0', '-i', bench.HERE / 'due.patch'], cwd=script.parent, check=True)
+    shutil.copy(bench.HERE / 'replication.php', script.parent)
+    php = script.read_text()
+    php = php.replace('$port !== 16419', '$port !== 16436')
+    php = php.replace("'compress_encrypted' => true,", "'compress_encrypted' => true, 'pack_encrypted' => getenv('BENCH_PACK') === '1',")
+    # Check both process IDs and replication topology before the harness clears any data.
+    i = php.index("if (! $client->rawCommand('SCRIPT'")
+    php = php[:i] + "require __DIR__.'/replication.php';\n$links = new ReplicationMeter($client);\n" + php[i:]
+    i = php.index('$actual = Codec::compression($bytes);')
+    php = php[:i] + """if ((ord($bytes[2]) === 3) !== (getenv('BENCH_PACK') === '1')) {
+        throw new RuntimeException('Unexpected packing decision');
+    }
+    """ + php[i:]
+    script.write_text(php[:php.index('$meter = new RedisMeter(')] + """$links->start();
+$enqueue = $links->measure(fn () => $push($n));
+$drain = $links->measure(fn () => $drainJobs($n));
+$verify($n);
+$dashboard = $links->measure($readDashboard);
+$readDashboard(true);
+$links->verify($ids);
+echo json_encode(compact('mode', 'batch', 'retry', 'kind', 'size', 'encrypted', 'repeat', 'n',
+    'codec', 'compressed', 'monitored', 'transport', 'enqueue', 'drain', 'dashboard'), JSON_THROW_ON_ERROR).PHP_EOL;
+""")
+    return script, digest
+
+
+def run(args):
+    root = args.horizon.resolve()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('REDIS_', 'ID_QUEUE_', 'BENCH_'))}
+    env.update(REDIS_CLIENT='phpredis', REDIS_PORT='16436', BENCH_DISPOSABLE_REDIS_PORT='16436',
+               BENCH_REDIS_ID=args.primary_id, BENCH_REPLICA_ID=args.replica_id, BENCH_DRIVER='horizon-id',
+               BENCH_RETRY='0', BENCH_BATCH='100', BENCH_TAGS='0')
+    with TemporaryDirectory() as tmp, args.raw.open('x') as out:
+        sources = zip(REFERENCES, (args.release, args.prior, args.current), strict=True)
+        copies = {v: prepare(src, Path(tmp) / v, REFERENCES[v]) for v, src in sources}
+        copies[PACKED] = copies['1cdf5da']
+        for kind, size, encrypted, repeat, version in plan():
+            script, digest = copies[version]
+            env.update(BENCH_PACK=str(int(version == PACKED)), BENCH_ENCRYPTED=str(int(encrypted)))
+            cmd = ['taskset', '-c', str(args.cpu), 'php', '-d', 'memory_limit=512M', '-d', 'opcache.enable_cli=0',
+                   '-d', f'auto_prepend_file={root}/vendor/autoload.php', script, root, '16436', 'zstd',
+                   kind, str(size), str(JOBS), str(repeat)]
+            output = subprocess.check_output(cmd, text=True, env=env)
+            if not output.startswith('{'):
+                raise RuntimeError(output[:800])
+            row = json.loads(output)
+            row.update(version=version, source_sha256=digest, cpu=args.cpu)
+            print(json.dumps(row, separators=(',', ':')), file=out, flush=True)
+            print(kind, size, encrypted, repeat, version, flush=True)
+
+
+def summarize(args):
+    groups = defaultdict(list)
+    fields = ('kind', 'size', 'encrypted', 'repeat', 'version')
+    with args.raw.open() as f:
+        for case, row in zip(plan(), map(json.loads, f), strict=True):
+            version = row['version']
+            source = REFERENCES['1cdf5da' if version == PACKED else version]
+            if (tuple(row[k] for k in fields) != case or row['n'] != JOBS or row['source_sha256'] != source
+                    or row['compressed'] != (0 if row['size'] == 256 else JOBS) or row['codec'] != 'zstd'
+                    or row['mode'] != 'horizon-id' or row['transport'] != 'phpredis'
+                    or row['batch'] != JOBS or row['retry'] or row['monitored']):
+                raise ValueError(f'Unexpected sample for {case}')
+            sample = {}
+            for metric in ('client_B', 'replication_B'):
+                values = [row[p][metric] for p in PHASES]
+                if min(values) < 0 or min(values[:2]) <= 0 or (metric == 'client_B' and not values[2]):
+                    raise ValueError('Invalid byte counters')
+                sample[metric] = sum(values) / JOBS
+                for phase, value in zip(PHASES, values):
+                    sample[f'{phase}_{metric}'] = value / JOBS
+            groups[(*case[:3], version)].append(sample)
+    rows = []
+    for key, samples in groups.items():
+        row = dict(zip(('kind', 'size', 'encrypted', 'version'), key), jobs=len(samples) * JOBS)
+        for metric in samples[0]:
+            value = median(r[metric] for r in samples)
+            row[metric] = round(value, 3)
+            if metric in ('client_B', 'replication_B'):
+                for version in REFERENCES:
+                    base = median(r[metric] for r in groups[(*key[:3], version)])
+                    row[f'{metric}_vs_{version}_pct'] = round(100 * (value / base - 1), 3)
+        rows.append(row)
+    with args.csv.open('x') as out:
+        writer = csv.DictWriter(out, fieldnames=list(rows[0]), lineterminator='\n')
+        writer.writeheader()
+        writer.writerows(rows)
+    print(sum(row['jobs'] for row in rows), 'verified jobs')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('raw', type=Path)
+    parser.add_argument('csv', type=Path)
+    parser.add_argument('--horizon', type=Path)
+    parser.add_argument('--release', type=Path)
+    parser.add_argument('--prior', type=Path)
+    parser.add_argument('--current', type=Path)
+    parser.add_argument('--primary-id')
+    parser.add_argument('--replica-id')
+    parser.add_argument('--cpu', type=int, default=2)
+    args = parser.parse_args()
+    if args.horizon:
+        if not all((args.release, args.prior, args.current, args.primary_id, args.replica_id)):
+            parser.error('Provide all three sources and both disposable run IDs')
+        run(args)
+    summarize(args)

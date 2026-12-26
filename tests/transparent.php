@@ -296,6 +296,59 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         Carbon::setTestNow();
     }
 
+    if ($horizon) {
+        // A listener can change tenants between decoding the migration
+        // payload and reserving that same job. The old key must stop working.
+        $wrongKey = new Encrypter(random_bytes(32), 'AES-256-CBC');
+        $swap = true;
+        $app['events']->listen(\Laravel\Horizon\Events\JobsMigrated::class,
+            function ($event) use ($app, $wrongKey, &$swap) {
+                if ($swap && $event->payloads->first() instanceof \IdQueue\DashboardPayload) {
+                    $swap = false;
+                    $app->instance('encrypter', $wrongKey);
+                }
+            });
+        Carbon::setTestNow($now = Carbon::now());
+        try {
+            $id = $queue->later(0, $probe);
+            try {
+                $queue->pop();
+                throw new LogicException('Reused an encrypted migration after tenant change');
+            } catch (\Illuminate\Contracts\Encryption\DecryptException) {
+                check(! $swap && $queue->delayedSize() === 1 && ! $queue->reservedSize(), 'Expected deferral');
+            }
+            $app->instance('encrypter', $originalKey);
+            Carbon::setTestNow($now->copy()->addSeconds(61));
+            $job = $queue->pop();
+            check($job->getJobId() === $id && $job->attempts() === 1, 'Tenant change consumed an attempt');
+            $job->fire();
+            check(array_pop(CatalogImport::$processed) === $products, 'Recovery after tenant change failed');
+        } finally {
+            $swap = false;
+            $app->instance('encrypter', $originalKey);
+            Carbon::setTestNow();
+        }
+
+        // A same-length change must still pass through mirror repair.
+        $before = null;
+        $app['events']->listen(\Laravel\Horizon\Events\JobsMigrated::class,
+            function ($event) use ($redis, $base, &$before) {
+                if ($before === null && $event->payloads->first() instanceof \IdQueue\DashboardPayload) {
+                    $member = $redis->lindex($base, 0);
+                    $before = $redis->hget("$base:bodies", $member);
+                    $broken = $before;
+                    $broken[8] = chr(ord($broken[8]) ^ 1);
+                    $redis->hset("$base:bodies", $member, $broken);
+                }
+            });
+        $id = $queue->later(0, $probe);
+        $job = $queue->pop();
+        check(is_string($before) && $job->getJobId() === $id
+            && $redis->hget("$base:bodies", $job->member) === $before, 'Migration bypassed mirror repair');
+        $job->fire();
+        check(array_pop(CatalogImport::$processed) === $products, 'Repair changed the command');
+    }
+
     // Laravel queue:retry uses a stored JSON command and preserves the UUID.
     [$manager, $queue] = $deploy();
     $id = $queue->push($probe);

@@ -139,6 +139,11 @@ $app['events']->listen([
     $seen[] = [$event::class, $payload, json_encode($payload->decoded, $flags)];
 });
 
+$app['events']->listen(JobsMigrated::class, function ($event) {
+    $payload = $event->payloads->sole();
+    $payload->decoded['data']['command'] = 'edited by listener';
+    $payload->decoded['attempts'] = 33;
+});
 foreach ([EventProbe::class, SecretEventProbe::class] as $type) {
     $seen = [];
     $id = $q->push(new $type(sample()));
@@ -155,4 +160,18 @@ foreach ([EventProbe::class, SecretEventProbe::class] as $type) {
     verify($job->getReservedJob() === $seen[6][2], 'Reserved job snapshot mismatch');
 }
 verify(EventProbe::$handled === 2 && $q->size() === 0, 'Incomplete delivery');
+
+// Model another worker reserving the migrated job while the listener runs.
+$claimed = $next = null;
+$app['events']->listen(JobsMigrated::class, function () use ($q, &$claimed, &$next) {
+    $claimed = $q->pop();
+    $next = $q->push(new EventProbe(sample()));
+});
+$original = $q->later(0, new SecretEventProbe(sample()));
+$actual = $q->pop();
+verify($claimed->getJobId() === $original && $actual->getJobId() === $next && $original !== $next,
+    'Reused the migration event after another worker claimed its job');
+$claimed->fire();
+$actual->fire();
+verify(EventProbe::$handled === 4 && $q->size() === 0, 'Competing worker lost a job');
 echo 'PASS '.getenv('REDIS_CLIENT')." Horizon event metadata, snapshots, release, migration and delivery\n";
