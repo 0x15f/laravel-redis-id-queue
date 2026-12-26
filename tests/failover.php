@@ -72,6 +72,20 @@ function ready(array $nodes): bool
             if ($state['master_link_status'] !== 'up' || $state['master_sync_in_progress']) {
                 return false;
             }
+            // Replication can be live before cluster gossip reaches the
+            // voters. A voter that still sees a primary denies promotion.
+            $primary = $nodes[$state['master_port']] ?? null;
+            if (! $primary) {
+                return false;
+            }
+            $id = $node->rawCommand('CLUSTER', 'MYID');
+            $primaryId = $primary->rawCommand('CLUSTER', 'MYID');
+            foreach ($nodes as $observer) {
+                $members = $observer->rawCommand('CLUSTER', 'REPLICAS', $primaryId);
+                if (! is_array($members) || count($members) !== 1 || ! str_starts_with($members[0], $id.' ')) {
+                    return false;
+                }
+            }
         } elseif ($state['connected_slaves'] !== 1) {
             return false;
         }
