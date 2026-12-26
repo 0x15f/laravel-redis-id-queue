@@ -59,6 +59,14 @@ ATTRIBUTES = {
 }
 ATTRIBUTES['previous-both'] = ATTRIBUTES['previous']
 ATTRIBUTES['current-both'] = ATTRIBUTES['current']
+COMPLETION = {
+    'v0.3.0': SOURCES['v0.3.0'],
+    'previous': ATTRIBUTES['current'],
+    'current': 'f213231701aa0aef994c236bc4e1c1aa87ad91c2892fa65e48d51c449fa06182',
+}
+COMPLETION['previous-both'] = COMPLETION['previous']
+COMPLETION['current-both'] = COMPLETION['current']
+TAGLESS_CASE = ('catalog', 4096, 85, False)
 HISTORY_CASES = [
     ('catalog', 256, 150, False),
     ('catalog', 4096, 100, False),
@@ -71,6 +79,8 @@ KEY = 'bench:queue:idq:{default}'
 def plan(args):
     versions = (*HISTORY, 'trimmed') if args.history else VERSIONS
     cases = HISTORY_CASES if args.sources is not SOURCES else [(*case, False) for case in CASES]
+    if args.completion:
+        cases = [*cases, TAGLESS_CASE]
     if args.notifications or args.metadata or args.dispatch_cost:
         versions = tuple(args.sources)
         orders = [[versions[(pos + i) % 5] for pos in (0, 1, 4, 2, 3)] for i in range(5)]
@@ -78,7 +88,7 @@ def plan(args):
         orders = list(permutations(DELIVERY))
     else:
         orders = [[versions[(pos + i) % 4] for pos in (0, 1, 3, 2)] for i in range(4)]
-    if args.attribute_retest:
+    if args.attribute_retest or args.completion_retest:
         for repeat, order in enumerate(orders, 1):
             for version in order:
                 yield 'predis', 'catalog', 4096, 400, True, repeat, version, False
@@ -104,7 +114,7 @@ def prepare(source, target, version, sources):
             if php.count(hook) != 1:
                 raise ValueError('Expected one queue configuration')
             php = php.replace(hook, hook + " 'notify' => getenv('BENCH_QUIET') !== '1',")
-        if sources is METADATA or sources is DISPATCH or sources is ATTRIBUTES:
+        if sources in (METADATA, DISPATCH, ATTRIBUTES, COMPLETION):
             # Count the frame versions during the existing untimed replay.
             changes = {
                 "'compress_encrypted' => true,": """'compress_encrypted' => true,
@@ -117,7 +127,7 @@ def prepare(source, target, version, sources):
     $frame_bytes += strlen($bytes);""",
                 "'compressed_sample', 'enqueue'": "'compressed_sample', 'frames', 'frame_bytes', 'enqueue'",
             }
-            if sources is DISPATCH or sources is ATTRIBUTES:
+            if sources in (DISPATCH, ATTRIBUTES, COMPLETION):
                 changes.update({
                     '$frames = [];': '$frames = $iq4_modes = [];',
                     '$frame_bytes += strlen($bytes);': """$frame_bytes += strlen($bytes);
@@ -127,7 +137,7 @@ def prepare(source, target, version, sources):
     }""",
                     "'frames', 'frame_bytes'": "'frames', 'frame_bytes', 'iq4_modes'",
                 })
-            if sources is ATTRIBUTES:
+            if sources in (ATTRIBUTES, COMPLETION):
                 job = r'class CompressionBenchJob implements \Illuminate\Contracts\Queue\ShouldQueue'
                 changes.update({
                     job: r"""#[\Illuminate\Queue\Attributes\Tries(4)]
@@ -157,6 +167,37 @@ def prepare(source, target, version, sources):
                 throw new RuntimeException('Incorrect completed Horizon job settings');
             }
             $index++;""",
+                })
+            if sources is COMPLETION:
+                # A job can carry a tag while Horizon monitors nothing. Distinguish
+                # these jobs from the tagless case, even when both indexes are empty.
+                changes.update({
+                    'public static bool $monitored': 'public static bool $tagged',
+                    'return self::$monitored ?': 'return self::$tagged ?',
+                    "$monitored = CompressionBenchJob::$monitored = getenv('BENCH_TAGS') === '1';":
+                        """$monitored = getenv('BENCH_TAGS') === '1';
+$tagged = CompressionBenchJob::$tagged = getenv('BENCH_JOB_TAGGED') === '1';
+$expectedTags = $tagged ? [CompressionBenchJob::TAG] : [];""",
+                    "$settings = [$decoded['maxTries']": """if ($decoded['tags'] !== $expectedTags) {
+        throw new RuntimeException('Incorrect queued tags');
+    }
+    $settings = [$decoded['maxTries']""",
+                    'use ($repo, &$ids, $expected, $encrypted)': 'use ($repo, &$ids, $expected, $encrypted, $expectedTags)',
+                    "if ($check && [$payload['maxTries']": """if ($check && $payload['tags'] !== $expectedTags) {
+                throw new RuntimeException('Incorrect completed tags');
+            }
+            if ($check && [$payload['maxTries']""",
+                    '$readDashboard(true);': """$readDashboard(true);
+// Check membership outside all timed phases, including the dashboard read.
+$members = app('redis')->connection('horizon')->zrange('monitored_jobs', 0, -1);
+$monitored_jobs = count($members);
+$expectedMembers = $monitored ? $ids : [];
+sort($expectedMembers, SORT_STRING);
+sort($members, SORT_STRING);
+if ($members !== $expectedMembers) {
+    throw new RuntimeException('Incorrect Horizon monitored_jobs membership');
+}""",
+                    "'attributes', 'enqueue'": "'attributes', 'tagged', 'monitored_jobs', 'enqueue'",
                 })
             for marker, replacement in changes.items():
                 if php.count(marker) != 1:
@@ -203,6 +244,20 @@ def check_frames(row, dispatch_cost=False, attributes=False):
         raise ValueError(f"Unexpected {row['version']} job settings: {row.get('attributes')}")
 
 
+def is_tagged(args, kind, size, count, monitored):
+    return not args.completion_tagless_retest and (kind, size, count, monitored) != TAGLESS_CASE
+
+
+def check_completion(args, row):
+    tagged = is_tagged(args, row['kind'], row['size'], row['n'], row['monitored'])
+    monitored = row['monitored']
+    retained = row['memory'][2][1]
+    if (row['tagged'] is not tagged or row['monitored_jobs'] != (row['n'] if monitored else 0)
+            or ('bench:horizon:monitored_jobs' in retained) != monitored
+            or ('bench:horizon:bench:catalog' in retained) != monitored):
+        raise ValueError(f"Unexpected {row['version']} tags or monitored_jobs index")
+
+
 def run(args):
     env = {k: v for k, v in os.environ.items() if not k.startswith(('REDIS_', 'BENCH_', 'ID_QUEUE_'))}
     env.update(REDIS_PORT='16386', BENCH_DISPOSABLE_REDIS_PORT='16386', BENCH_REDIS_ID=args.run_id, BENCH_TAGS='0')
@@ -232,6 +287,8 @@ def run(args):
             env.update(REDIS_CLIENT=client, BENCH_ENCRYPTED=str(int(encrypted)),
                        BENCH_SPARSE=str(int(version == 'sparse')), BENCH_TRIM=str(int(version == 'trimmed')),
                        BENCH_TAGS=str(int(monitored)), BENCH_QUIET=str(int(version == 'quiet')))
+            if args.completion:
+                env['BENCH_JOB_TAGGED'] = str(int(is_tagged(args, kind, size, count, monitored)))
             if args.metadata or args.dispatch_cost:
                 both = version in ('both', 'previous-both', 'current-both')
                 env.update(BENCH_COMPACT=str(int(both or version == 'compact')),
@@ -247,6 +304,8 @@ def run(args):
                        memory=[json.loads(line) for line in result.stderr.splitlines()])
             if args.metadata or args.dispatch_cost:
                 check_frames(row, args.dispatch_cost, args.attributes)
+            if args.completion:
+                check_completion(args, row)
             print(json.dumps(row, separators=(',', ':')), file=out, flush=True)
             print(client, kind, size, count, encrypted, repeat, version, flush=True)
 
@@ -314,6 +373,12 @@ def summarize(args):
                 enqueue = row['enqueue']
                 data.update(enqueue_php_us=enqueue['php_cpu_us']/n, enqueue_s=metrics['enqueue_s'],
                             enqueue_extra_B=enqueue['php_extra_bytes'], enqueue_peak_B=enqueue['php_peak_bytes'])
+            if args.completion:
+                check_completion(args, row)
+                drain = row['drain']
+                data.update(tagged=int(row['tagged']), monitored_jobs=row['monitored_jobs'],
+                            drain_s=metrics['drain_s'], drain_php_us=drain['php_cpu_us']/n,
+                            drain_redis_us=drain['redis']['cpu_us']/n, drain_operations=drain['redis']['commands']/n)
             if args.delivery or args.notifications or args.metadata or args.dispatch_cost:
                 data.update({k: metrics[k] for k in ('enqueue_B', 'drain_B', 'read_B', 'read_php_us', 'read_extra_B')})
             data.update(queued_B=queued[2]/n, attempts_B=attempts/n, retained_B=retained[2]/n,
@@ -353,8 +418,15 @@ if __name__ == '__main__':
     mode.add_argument('--dispatch-retest', action='store_true', help='Repeat the monitored dispatch cases with larger batches')
     mode.add_argument('--attributes', action='store_true', help='Compare attributed jobs with v0.3.0 and 89174d1')
     mode.add_argument('--attribute-retest', action='store_true', help='Repeat the encrypted 4 KiB Predis case in larger batches')
+    mode.add_argument('--completion', action='store_true', help='Compare Horizon tag handling with v0.3.0 and c7cb000')
+    mode.add_argument('--completion-retest', action='store_true', help='Repeat the tagged unmonitored encrypted Predis case')
+    mode.add_argument('--completion-tagless-retest', action='store_true', help='Repeat the encrypted Predis case without job tags')
     args = parser.parse_args()
-    if args.attribute_retest:
+    if args.completion_tagless_retest:
+        args.completion_retest = True
+    if args.completion_retest:
+        args.completion = True
+    if args.attribute_retest or args.completion:
         args.attributes = True
     if args.dispatch_retest or args.attributes:
         args.dispatch_cost = True
@@ -363,9 +435,9 @@ if __name__ == '__main__':
     if args.tag_retest:
         args.history = True
         HISTORY_CASES = [('catalog', 4096, 375, True)]
-    args.sources = (ATTRIBUTES if args.attributes else DISPATCH if args.dispatch_cost else METADATA if args.metadata
-                    else NOTIFICATIONS if args.notifications else DELIVERY if args.delivery else HISTORY if args.history
-                    else SOURCES)
+    args.sources = (COMPLETION if args.completion else ATTRIBUTES if args.attributes else DISPATCH if args.dispatch_cost
+                    else METADATA if args.metadata else NOTIFICATIONS if args.notifications else DELIVERY if args.delivery
+                    else HISTORY if args.history else SOURCES)
     if args.horizon:
         if args.notifications and not args.before_delivery:
             parser.error('Provide 1be184a with --before-delivery')

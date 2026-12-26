@@ -297,6 +297,47 @@ LUA, count($keys), array_merge($keys, $args));
         }
     }
 
+    /**
+     * @internal Return false before writing if the normal listener must handle it.
+     * Only bounded string tags have the same membership rules in PHP and Redis.
+     */
+    public function completeWithTags(DashboardPayload $payload, HorizonTags $repository): bool
+    {
+        $connection = $payload->connectionName;
+        if (! $connection || ! $this->enabled($connection)) {
+            return false;
+        }
+
+        $tags = $payload->tags();
+        $index = $payload->isSilenced() ? 'silenced_jobs' : 'completed_jobs';
+        if ($tags === []) {
+            $this->finish($connection, $payload->queueName, $payload, $index, $this->completedJobExpires);
+
+            return true;
+        }
+
+        if (! is_array($tags) || ! HorizonTags::canCheckInRedis($tags)
+            || $this->completedJobExpires <= 0 || $this->monitoredJobExpires <= 0) {
+            return false;
+        }
+
+        try {
+            return $this->finish($connection, $payload->queueName, $payload, $index, $this->completedJobExpires,
+                tags: $repository->tryEmptySet() ? [] : $tags);
+        } catch (\RuntimeException|\Predis\Response\ServerException $error) {
+            // A Redis ACL selector can allow separate operations but reject
+            // EVAL's expanded key list before running any Lua. Never retry
+            // script failures or an ambiguous transport error.
+            $message = $error->getMessage();
+            if (str_starts_with($message, 'NOPERM ') && str_contains($message, 'permissions to access')
+                && ! str_contains($message, 'user_script')) {
+                return false;
+            }
+
+            throw $error;
+        }
+    }
+
     public function remember($connection, $queue, JobPayload $payload)
     {
         if (! $this->enabled($connection)) {
@@ -321,7 +362,8 @@ LUA, count($keys), array_merge($keys, $args));
      * A handler may outlive the pending TTL. Rebuild the full record only when
      * needed and recheck the attempt in the same script as the index writes.
      */
-    private function finish($connection, $queue, JobPayload $payload, string $index, int $ttl, $exception = null): bool
+    private function finish($connection, $queue, JobPayload $payload, string $index, int $ttl, $exception = null,
+        ?array $tags = null): bool
     {
         $keys = [$payload->id(), $index, 'pending_jobs'];
         // Pass the dispatch marker on every completion. Only failures need
@@ -333,6 +375,15 @@ LUA, count($keys), array_merge($keys, $args));
             array_push($keys, 'recent_failed_jobs', 'completed_jobs', 'silenced_jobs');
             array_push($args, (string) $exception, method_exists($exception, 'context')
                 ? (string) json_encode($exception->context()) : '');
+        } elseif ($tags !== null) {
+            $keys[] = 'monitoring';
+            if ($tags !== []) {
+                $keys[] = 'monitored_jobs';
+                $args[] = $args[3] + ($this->monitoredJobExpires - $ttl) * 60;
+                foreach ($tags as $tag) {
+                    $args[] = $tag;
+                }
+            }
         }
 
         $script = <<<'LUA'
@@ -343,13 +394,30 @@ local status, previous, pushed = fields[1], tonumber(fields[2]) or -1, fields[3]
 if pushed and pushed ~= '' and ARGV[6] ~= '' and pushed ~= ARGV[6] then return 0 end
 if previous > tonumber(ARGV[3]) or status == 'failed'
     or (status == 'completed' and ARGV[5] ~= '1' and previous >= 0) then return 0 end
-local failed = #KEYS > 3
+local failed = #KEYS == 6
+local combined = #KEYS == 4 or #KEYS == 5
 if previous < 0 or not fields[4] or redis.call('hexists', KEYS[1], 'payload') == 0 then
+    -- Let the regular listener rebuild an expired record with the full frame.
+    if combined then return 0 end
     local offset = failed and 9 or 7
     if not ARGV[offset] then return -1 end
     redis.call('hset', KEYS[1], 'id', id, 'connection', ARGV[offset], 'queue', ARGV[offset+1],
         'name', ARGV[offset+2], 'payload', ARGV[offset+3], 'iq_pushed', ARGV[6],
         unpack(ARGV[offset+4] == '1' and {'created_at', ARGV[2]} or {}))
+end
+local monitored = false
+if #KEYS == 4 then
+    -- A previous lookup found no monitored tags. Recheck atomically.
+    if redis.pcall('scard', KEYS[4]) ~= 0 then return 0 end
+elseif #KEYS == 5 then
+    for i = 8, #ARGV do
+        local hit = redis.pcall('sismember', KEYS[4], ARGV[i])
+        if type(hit) ~= 'number' then return 0 end
+        if hit == 1 then
+            monitored = true
+            break
+        end
+    end
 end
 redis.call('zadd', KEYS[2], -ARGV[2], id)
 redis.call('zrem', KEYS[3], id)
@@ -367,7 +435,14 @@ elseif status ~= 'completed' then
 elseif fields[2] ~= ARGV[3] then
     redis.call('hset', KEYS[1], 'iq_attempts', ARGV[3])
 end
-redis.call('expireat', KEYS[1], ARGV[4])
+if monitored then
+    local added = redis.pcall('zadd', KEYS[5], -ARGV[2], id)
+    if type(added) ~= 'number' then
+        redis.call('expireat', KEYS[1], ARGV[4])
+        return redis.error_reply('ERR monitored_jobs: ' .. added.err)
+    end
+end
+redis.call('expireat', KEYS[1], monitored and ARGV[7] or ARGV[4])
 return 1
 LUA;
         $result = Script::runArgs($redis, $script, count($keys), array_merge($keys, $args));

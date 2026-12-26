@@ -14,13 +14,22 @@ final class HorizonTags extends RedisTagRepository
     // A null hint keeps Horizon's normal reads after a permission denial.
     private ?bool $targeted = true;
 
+    /** A hint to try SCARD first. Completion always checks Redis again. */
+    private bool $empty = true;
+
+    /** @internal */
+    public function tryEmptySet(): bool
+    {
+        return $this->empty;
+    }
+
     public function monitored(array $tags)
     {
         if ($tags === []) {
             return [];
         }
 
-        if ($this->targeted && count($tags) <= 32) {
+        if ($this->targeted && self::canCheckInRedis($tags)) {
             $matches = $this->matchingIndexes($tags);
             if ($matches !== null) {
                 $result = [];
@@ -35,6 +44,7 @@ final class HorizonTags extends RedisTagRepository
         }
 
         $monitored = $this->monitoring();
+        $this->empty = $monitored === [];
         if ($this->targeted !== null) {
             $this->targeted = count($monitored) >= self::TARGETED_THRESHOLD;
         }
@@ -42,15 +52,23 @@ final class HorizonTags extends RedisTagRepository
         return array_intersect($tags, $monitored);
     }
 
-    private function matchingIndexes(array $tags): ?array
+    /** @internal Keep large arguments and non-string comparisons on Horizon's path. */
+    public static function canCheckInRedis(array $tags): bool
     {
-        // Keep large arguments and non-string comparisons on Horizon's path.
+        if (count($tags) > 32) {
+            return false;
+        }
         foreach ($tags as $tag) {
             if (! is_string($tag) || strlen($tag) > 256) {
-                return null;
+                return false;
             }
         }
 
+        return true;
+    }
+
+    private function matchingIndexes(array $tags): ?array
+    {
         // SISMEMBER works before Redis 6.2 and across both cluster clients.
         // The script returns an empty list if it cannot read the set.
         try {
@@ -82,7 +100,9 @@ LUA, 1, 'monitoring', ...array_values($tags));
             return null;
         }
 
-        $this->targeted = array_shift($matches) >= self::TARGETED_THRESHOLD;
+        $count = array_shift($matches);
+        $this->empty = $count === 0;
+        $this->targeted = $count >= self::TARGETED_THRESHOLD;
 
         return $matches;
     }

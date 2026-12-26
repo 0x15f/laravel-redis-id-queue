@@ -102,6 +102,15 @@ final class ServiceProvider extends Provider
         }
         if (config('id-queue.dashboard') && class_exists(\Laravel\Horizon\Repositories\RedisJobRepository::class)) {
             if (config('id-queue.dashboard') === true) {
+                // Only replace the listener whose completion contract we know.
+                $listener = \Laravel\Horizon\Listeners\MarkJobAsComplete::class;
+                if (! $this->app->bound($listener) && class_exists($listener)) {
+                    $file = (new \ReflectionClass($listener))->getFileName();
+                    if ($file && is_readable($file)
+                        && hash_file('sha256', $file) === 'ea19483f7e4bd01a25d47d616bd09b0abac3fe85ca2902f54d20694c4d28d5d0') {
+                        $this->app->bind($listener, HorizonCompletion::class);
+                    }
+                }
                 if (! method_exists(\Laravel\Horizon\Repositories\RedisMetricsRepository::class, 'incrementQueueAndJob')) {
                     $this->app->bind(\Laravel\Horizon\Listeners\UpdateJobMetrics::class, HorizonMetrics::class);
                 }

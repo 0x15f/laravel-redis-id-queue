@@ -43,14 +43,14 @@ final class HistoryProbe implements ShouldBeEncrypted
 {
     public string $body;
 
-    public function __construct()
+    public function __construct(private array $labels = ['history:probe'])
     {
         $this->body = str_repeat('private-product-row', 400);
     }
 
     public function tags(): array
     {
-        return ['history:probe'];
+        return $this->labels;
     }
 
     public function handle(): void {}
@@ -88,6 +88,9 @@ if ($cluster) {
 }
 config([
     'id-queue.dashboard' => true,
+    'horizon.trim.completed' => 15,
+    'horizon.trim.monitored' => 5,
+    'horizon.silenced_tags' => ['history:quiet'],
     'queue.connections.history' => [
         'driver' => 'horizon-id', 'connection' => 'default', 'queue' => 'orders',
         'dashboard_receipts' => true, 'migration' => 'id', 'compress_encrypted' => true,
@@ -98,6 +101,11 @@ $q = app('queue')->connection('history');
 $jobs = app(JobRepository::class);
 $tags = app(TagRepository::class);
 $r = app('redis')->connection('horizon');
+$listener = \Laravel\Horizon\Listeners\MarkJobAsComplete::class;
+if (hash_file('sha256', (new ReflectionClass($listener))->getFileName())
+    === 'ea19483f7e4bd01a25d47d616bd09b0abac3fe85ca2902f54d20694c4d28d5d0') {
+    verify(app($listener) instanceof \IdQueue\HorizonCompletion, 'Combined completion listener inactive');
+}
 if ($client === 'phpredis' || method_exists($r->client()->getCommandFactory(), 'getProcessor')) {
     verify(\IdQueue\Script::standardKeys($r), 'Stock Redis client did not use the compact ID argument');
 }
@@ -116,6 +124,49 @@ $tags->stopMonitoring('history:1');
 verify($tags->monitored($watch) === ['last' => "history:\0tag"], 'Stale tag monitoring after removal');
 $r->del('monitoring');
 verify($tags->monitored($watch) === [], 'Expected an empty monitoring set after deletion');
+
+// The per-tag list reflects monitoring at dispatch. The monitored index and
+// retention reflect the latest selection when the worker finishes. Use a
+// shorter monitored TTL to catch implementations that keep the longer one.
+$tags->monitor('history:unrelated');
+foreach ([
+    'start' => [['history:other', 'history:change'], 'history:change'],
+    'stop' => [['history:change'], 'history:change'],
+    'silenced' => [['history:quiet', "history:\0tag"], "history:\0tag"],
+    'expired' => [['history:expired'], 'history:expired'],
+    'long' => [[$longTag], $longTag],
+    'numeric' => [[42], '42'],
+    'many' => [array_map(fn ($n) => "history:many:$n", range(1, 33)), 'history:many:33'],
+] as $case => [$labels, $tag]) {
+    $monitorAtDispatch = $case === 'stop';
+    $monitorAtCompletion = ! $monitorAtDispatch;
+    $silenced = $case === 'silenced';
+    if ($monitorAtDispatch) {
+        $tags->monitor($tag);
+    }
+    $id = $q->push(new HistoryProbe($labels));
+    $job = $q->pop();
+    if ($case === 'expired') {
+        $r->expire($id, 0);
+    }
+    $monitorAtCompletion ? $tags->monitor($tag) : $tags->stopMonitoring($tag);
+    $job->fire();
+    verify(in_array($id, $tags->jobs($tag), true) === $monitorAtDispatch,
+        "Completion changed the dispatch tag list for $case");
+    verify(is_numeric($r->zscore('monitored_jobs', $id)) === $monitorAtCompletion,
+        "Stale monitored index for $case");
+    verify(is_numeric($r->zscore('silenced_jobs', $id)) === $silenced
+        && is_numeric($r->zscore('completed_jobs', $id)) === ! $silenced
+        && ! is_numeric($r->zscore('pending_jobs', $id)), "Wrong completion index for $case");
+    $record = $jobs->getJobs([$id])->sole();
+    verify($record->status === 'completed' && json_decode($record->payload, true)['tags'] === $labels,
+        "Lost completion or tags for $case");
+    $minutes = $monitorAtCompletion ? 5 : 15;
+    verify(abs($r->ttl($id) - $minutes * 60) < 10, "Wrong completion TTL for $case");
+    $tags->stopMonitoring($tag);
+}
+$tags->stopMonitoring('history:unrelated');
+
 $tags->monitor('history:probe');
 $probe = new HistoryProbe;
 

@@ -58,6 +58,84 @@ foreach ([
 }
 echo "PASS $client tag permissions and fallback\n";
 
+// A selector can permit dashboard scripts and separate SMEMBERS reads,
+// while denying EVAL access to the monitoring set in the same command.
+config(['id-queue.dashboard' => true, 'queue.connections.probe.driver' => 'horizon-id',
+    'horizon.trim.monitored' => 60, 'horizon.trim.completed' => 60]);
+foreach (['separate', 'no-membership', 'equal-retention', 'changed', 'wrong-type'] as $case) {
+    $user = 'completion-'.bin2hex(random_bytes(8));
+    $password = bin2hex(random_bytes(32));
+    $rules = $case === 'separate'
+        ? ['(+smembers ~finish:monitoring)', '(+eval +evalsha +hmget +hexists +hset +zadd +zrem +expireat ~finish:id ~finish:*_jobs)']
+        : ['~finish:*', '+eval', '+evalsha', '+smembers', '+scard', '+hmget', '+hexists', '+hset', '+zadd', '+zrem', '+expireat'];
+    if (in_array($case, ['equal-retention', 'changed', 'wrong-type'], true)) {
+        $rules[] = '+sismember';
+    }
+    if (! $admin->rawCommand('ACL', 'SETUSER', $user, 'reset', 'on', '>'.$password,
+        '+ping', '+select', '+client', ...$rules)) {
+        throw new RuntimeException($admin->getLastError());
+    }
+    try {
+        $manager = new RedisManager($app, $client, ['options' => ['prefix' => 'finish:'], 'horizon' => [
+            'host' => '127.0.0.1', 'port' => 16845, 'username' => $user, 'password' => $password,
+        ]]);
+        $repo = new HorizonTags($manager);
+        config(['horizon.trim.monitored' => $case === 'wrong-type' ? 5 : 60]);
+        $jobs = new \IdQueue\DashboardRepository($manager);
+        $payload = new \IdQueue\DashboardPayload(new \Laravel\Horizon\JobPayload(
+            '{"id":"id","attempts":1,"tags":["yes"]}'
+        ), 'probe', 'orders');
+        if ($case === 'changed') {
+            $repo->monitored(['yes']);
+        }
+        $admin->sadd('finish:monitoring', $case === 'equal-retention' ? 'no' : 'yes');
+        if ($case !== 'changed') {
+            $repo->monitored(['yes']);
+        }
+        $admin->hmset('finish:id', ['id' => 'id', 'payload' => '{}', 'status' => 'reserved', 'iq_attempts' => 1]);
+        if ($case === 'wrong-type') {
+            $admin->set('finish:monitored_jobs', 'unrelated');
+            try {
+                $jobs->completeWithTags($payload, $repo);
+                throw new RuntimeException('Monitored index error was lost');
+            } catch (Throwable $error) {
+                if (! str_contains($error->getMessage(), 'WRONGTYPE')) {
+                    throw $error;
+                }
+            }
+            if ($admin->get('finish:monitored_jobs') !== 'unrelated'
+                || $admin->hget('finish:id', 'status') !== 'completed'
+                || ! is_numeric($admin->zscore('finish:completed_jobs', 'id'))
+                || abs($admin->ttl('finish:id') - 3600) > 10) {
+                throw new RuntimeException('Failed monitored write changed completion or retention');
+            }
+            continue;
+        }
+        $combined = $jobs->completeWithTags($payload, $repo);
+        if ($combined !== ($case === 'equal-retention')) {
+            throw new RuntimeException("Unexpected completion path for $case");
+        }
+        if (! $combined) {
+            if ($admin->hget('finish:id', 'status') !== 'reserved' || $admin->exists('finish:completed_jobs')) {
+                throw new RuntimeException("Completion wrote before falling back for $case");
+            }
+            $jobs->completed($payload);
+            if ($repo->monitored($payload->tags())) {
+                $jobs->remember('probe', 'orders', $payload);
+            }
+        }
+        if ($admin->hget('finish:id', 'status') !== 'completed'
+            || ! is_numeric($admin->zscore('finish:completed_jobs', 'id'))
+            || is_numeric($admin->zscore('finish:monitored_jobs', 'id')) !== ($case !== 'equal-retention')) {
+            throw new RuntimeException("Unexpected completion indexes for $case");
+        }
+    } finally {
+        $admin->rawCommand('ACL', 'DELUSER', $user);
+        $admin->del('finish:monitoring', 'finish:id', 'finish:completed_jobs', 'finish:monitored_jobs');
+    }
+}
+echo "PASS $client completion permissions, equal retention and monitoring changes\n";
+
 
 // A deployment may grant ZREM but not the range variant. Verify the script
 // moves only the selected prefix and still wakes one consumer per moved job.
