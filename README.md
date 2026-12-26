@@ -35,6 +35,8 @@ Encrypted compression adds CPU work on dispatch, reservation and dashboard reads
 
 **Short jobs** can save a Redis round trip by [writing metrics with completion](docs/InlineMetrics.md), including jobs without tags. This samples the job timer before the dashboard write. Leave it off if your alerts or worker scaling depend on the existing runtime measurements.
 
+**Workers on standalone Redis** can [acknowledge the lease and complete Horizon history together](docs/InlineAck.md). This saves another round trip on eligible successful jobs, including encrypted jobs. Use a stable shared database. A dashboard error can still leave a completed job with missing indexes or metrics. Keep receipts enabled if you need terminal history repair.
+
 **Long-lived producers** can [send the job body once](docs/InlinePush.md) for both immediate and [delayed jobs](docs/DelayedPush.md) when the queue and compact Horizon history share a standalone Redis database. Redis still stores two copies. The first push on each Horizon client needs an extra write, so measure short requests separately. Leave this off for dynamic database routing.
 
 **Batches of delayed jobs** can [defer full Horizon payloads](docs/LazyMigrations.md) to reduce worker memory on PHP 8.4+ with the stock migration listener. Separately, [reusing frames across reservations](docs/MigrationWindow.md) cut median worker traffic by 29% and raised peak worker heap by 17% in a single-worker test. Leave frame reuse off when jobs run slowly or many workers compete for the same queue.
@@ -114,6 +116,7 @@ Publish the optional config file with `php artisan vendor:publish --tag=id-queue
 | `ID_QUEUE_DASHBOARD` | `auto` | Follow the rollout or explicitly select `read`, `true` or `false` |
 | `ID_QUEUE_DASHBOARD_TIMESTAMPS` | `true` | Keep raw `created_at` and `updated_at` fields on compact history. [Check readers before disabling them](docs/History.md) |
 | `ID_QUEUE_INLINE_METRICS` | `false` | [Write job and queue metrics with completion](docs/InlineMetrics.md) for eligible Horizon jobs. Changes when runtime is sampled |
+| `ID_QUEUE_INLINE_ACK` | `false` | [Combine lease removal and completion](docs/InlineAck.md) on shared standalone Redis. Skips receipt-backed connections |
 | `ID_QUEUE_MIRROR_BODIES` | `false` | [Keep a second body hash](docs/Storage.md) for automatic repair |
 | `ID_QUEUE_SPARSE_ATTEMPTS` | `false` | [Allocate attempt counters on first reservation](docs/Counters.md) for new jobs |
 | `ID_QUEUE_NOTIFY` | `true` | Send Redis wake-ups. [Disable only when every worker polls](docs/Notifications.md) with `block_for=null` |
@@ -129,7 +132,7 @@ For individual connections, the [manual drivers](docs/Migration.md#manual-config
 - **Duplicate delivery.** A lease token rejects stale acknowledgements, releases and failure callbacks. A worker can still crash after committing an external effect. Use an idempotency key at the destination. [Optional middleware](docs/Deduplication.md) can suppress overlapping and completed operations.
 - **Redis data loss.** Both body copies share a slot. A lost shard or evicted list can still lose jobs. Read the [memory pressure](docs/Pressure.md) and [failover](docs/Failover.md) guides.
 - **Unavailable decoders or keys.** Missing keys defer jobs when the driver must decrypt compressed commands. For uncompressed commands, Laravel decrypts at execution and a missing key can consume an attempt. Invalid frames with no usable copy go to quarantine. Keep previous application keys and decoders available for retained history.
-- **Interrupted writes.** A lost dispatch reply can leave a job queued. Check application state before retrying. Queue acknowledgement and dashboard updates use separate writes. Receipts can repair terminal history.
+- **Interrupted writes.** A lost dispatch reply can leave a job queued. Check application state before retrying. Queue acknowledgement and dashboard updates normally use separate writes. Even a combined script can fail after it removes the lease. Receipts can repair terminal history.
 
 This is a pre-1.0 package. [Concurrent and crash tests](docs/Soak.md) use synthetic data. Rehearse deployment and rollback against your own job classes, Redis topology and failure policy.
 

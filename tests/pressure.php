@@ -8,6 +8,8 @@ use IdQueue\Store;
 use Illuminate\Redis\RedisManager;
 use Illuminate\Support\Carbon;
 use Laravel\Horizon\Contracts\JobRepository;
+use Laravel\Horizon\Contracts\MetricsRepository;
+use Laravel\Horizon\Contracts\TagRepository;
 use Laravel\Horizon\Events\JobDeleted;
 use Laravel\Horizon\Events\JobPending;
 
@@ -56,7 +58,7 @@ foreach (['default', 'horizon'] as $name) {
 }
 check(config('database.redis.client') === $client && config('database.redis.options.prefix') === "$prefix:queue:" &&
     config('database.redis.horizon.options.prefix') === "$prefix:horizon:", 'Unexpected Redis config');
-config(['id-queue.dashboard' => true, 'id-queue.inline_push' => true]);
+config(['id-queue.dashboard' => true, 'id-queue.inline_push' => true, 'id-queue.inline_ack' => true]);
 $app->register(\IdQueue\ServiceProvider::class);
 $admin = new Redis;
 $admin->connect('127.0.0.1', 16845, 2);
@@ -117,6 +119,30 @@ foreach (['cold', 'warm'] as $phase) {
 }
 echo "PASS $client inline push under cold and warm memory pressure\n";
 
+$metrics = app(MetricsRepository::class);
+$before = $metrics->throughputForQueue('inline');
+$id = $inline->push(new PressureProbe);
+$job = $inline->pop();
+rejectUnderPressure($admin, fn () => $job->delete());
+check($metrics->throughputForQueue('inline') === $before, 'Rejected metric sample changed throughput');
+if ($job->acknowledged) {
+    // Redis can allow the script's initial removals and the rest of its
+    // writes, then reject the independent metrics script under noeviction.
+    $job->delete();
+    check(! $inline->size() && ! $redis->hexists("$key:bodies", $job->member)
+        && $dashboard->hget($id, 'status') === 'completed' && $metrics->throughputForQueue('inline') === $before,
+        'Replayed completion after a separate metric error');
+    echo "PASS $client acknowledged job survived a rejected metrics write\n";
+} else {
+    check($redis->hget("$key:leases", $job->member) === $job->token
+        && $redis->hexists("$key:bodies", $job->member) && $dashboard->hget($id, 'status') === 'reserved',
+        'Rejected inline ACK changed the live lease');
+    $job->delete();
+    check($job->acknowledged && $inline->size() === 0 && $dashboard->hget($id, 'status') === 'completed'
+        && $metrics->throughputForQueue('inline') === $before + 1, 'ACK failed after restoring capacity');
+    echo "PASS $client inline ACK rejected before lease removal and recovered\n";
+}
+
 // Both writes are legal separately. Exercise a denied proof SET and then
 // selectors that reject the combined EVAL key list before the script runs.
 $jobs = app(JobRepository::class);
@@ -158,6 +184,41 @@ foreach ([['proof', false], ['combined', false], ['proof', true], ['combined', t
 }
 config(['id-queue.inline_push' => false]);
 echo "PASS $client inline push permissions and one-time fallback\n";
+
+// Selectors allow the same ACK and history commands separately. Redis must
+// reject the mixed key list before either write, then authorize each half.
+$user = 'ack-'.bin2hex(random_bytes(8));
+$password = bin2hex(random_bytes(32));
+$commands = '+eval +evalsha +hget +hlen +zrem +hdel +hmget +hexists +zadd +hset +expireat +exists';
+check((bool) $admin->rawCommand('ACL', 'SETUSER', $user, 'reset', 'on', '>'.$password, '+ping', '+select',
+    "($commands +set ~$prefix:horizon:*)", "($commands ~$prefix:queue:*)"), 'Cannot create temporary ACK user');
+$tags = app(TagRepository::class);
+try {
+    $id = $inline->push(new PressureProbe);
+    $job = $inline->pop();
+    $server = ['host' => '127.0.0.1', 'port' => 16845, 'username' => $user, 'password' => $password];
+    $manager = new RedisManager($app, $client, [
+        'default' => ['prefix' => "$prefix:queue:"] + $server,
+        'horizon' => ['prefix' => "$prefix:horizon:"] + $server,
+    ]);
+    $app->instance(JobRepository::class, new DashboardRepository($manager));
+    $app->instance(TagRepository::class, new \IdQueue\HorizonTags($manager));
+    $restricted = new \IdQueue\IdQueue($manager, 'inline', 'default');
+    $restricted->setContainer($app);
+    $restricted->setConnectionName('inline')->setConfig($inline->getConfig());
+    $restricted->enableInlineAck([$app->getBindings()[\Laravel\Horizon\Listeners\MarkJobAsComplete::class]['concrete'], null]);
+    $count = $metrics->throughputForQueue('inline');
+    $before = $denials();
+    $restricted->deleteReserved('inline', $job);
+    check($denials() > $before && $job->acknowledged && $inline->size() === 0
+        && $dashboard->hget($id, 'status') === 'completed' && $metrics->throughputForQueue('inline') === $count + 1,
+        'Denied combined command did not fall back to one ACK and one completion');
+} finally {
+    $app->instance(JobRepository::class, $jobs);
+    $app->instance(TagRepository::class, $tags);
+    $admin->rawCommand('ACL', 'DELUSER', $user);
+}
+echo "PASS $client inline ACK with disjoint Redis permissions\n";
 
 $base = 'idq:{pressure}';
 $store = new Store($redis, $base, true);

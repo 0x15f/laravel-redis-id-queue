@@ -91,6 +91,7 @@ config([
     'id-queue.dashboard' => true,
     'id-queue.inline_metrics' => in_array('--inline', $argv, true),
     'id-queue.inline_push' => in_array('--inline', $argv, true),
+    'id-queue.inline_ack' => in_array('--inline', $argv, true),
     'id-queue.reuse_pending' => true,
 ]);
 Horizon::use('jobs');

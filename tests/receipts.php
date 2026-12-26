@@ -59,6 +59,7 @@ set_exception_handler(static function (Throwable $e): never {
 });
 config([
     'id-queue.dashboard' => true,
+    'id-queue.inline_ack' => true,
     'queue.connections.recover' => [
         'driver' => 'horizon-id', 'connection' => 'default', 'queue' => 'orders',
         'dashboard_receipts' => true, 'mirror_bodies' => true, 'required_codecs' => ['zstd'],
@@ -82,6 +83,8 @@ foreach ([false, true] as $failed) {
     check($jobs->getJobs([$id])->sole()->status === ($failed ? 'failed' : 'completed'), 'Normal terminal status');
     check(! $r->hlen($base.':receipts') && ! $r->zcard($base.':receipt-due'), 'Normal flow leaked receipts');
 }
+check(! $r->keys('*idq:inline:*') && ! app('redis')->connection('horizon')->keys('idq:inline:*'),
+    'Receipt-backed ACK unexpectedly established an inline marker');
 
 foreach ([false, true] as $failed) {
     $id = $queue->push(new ReceiptProbe);

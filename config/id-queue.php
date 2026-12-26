@@ -30,6 +30,8 @@ return [
     'dashboard_timestamps' => env('ID_QUEUE_DASHBOARD_TIMESTAMPS', true),
     // Sample successful jobs before the completion write and send metrics with it.
     'inline_metrics' => env('ID_QUEUE_INLINE_METRICS', false),
+    // Acknowledge eligible standalone leases and finish Horizon history together.
+    'inline_ack' => env('ID_QUEUE_INLINE_ACK', false),
 
     // Auto selects dual readers before compact writes. Manual drivers default to stock Horizon.
     'dashboard' => env('ID_QUEUE_DASHBOARD', 'auto'),

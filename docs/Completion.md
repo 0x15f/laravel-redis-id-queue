@@ -1,5 +1,7 @@
 # Horizon completion and monitored tags
 
+The measurements below use separate queue acknowledgements. For eligible workers on shared standalone Redis, [inline acknowledgement](InlineAck.md) can combine the lease removal with this completion step.
+
 Compared with `c7cb000`, median end-to-end throughput increased 9.52% with the default writer and 7.00% with IQ4 and encrypted packing. All 16 workloads with tags finished faster with each writer. The biggest improvement was on monitored jobs. With no job tags, throughput changed by +1.49% at default settings and −0.73% with IQ4. Three of four tagless IQ4 cases slowed down, at worst by 1.57%.
 
 This change targets CPU and worker round trips. Incremental PHP peak memory was unchanged at the median and median client traffic fell by only 0.21% at default settings. For larger bandwidth savings see the [IQ4 results](#cumulative-results-since-v030) below.

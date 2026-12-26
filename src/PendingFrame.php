@@ -47,6 +47,14 @@ final class PendingFrame
      */
     public static function push(Connection $connection, string $script, array $keys, string|array $source, array $args): int
     {
+        $result = self::execute($connection, $script, $keys, $source, $args);
+
+        return is_int($result) ? $result : throw new RuntimeException('Unknown outcome of Redis queue insertion.');
+    }
+
+    /** A combined ACK can return a structured error after lease removal. */
+    public static function execute(Connection $connection, string $script, array $keys, string|array $source, array $args): int|array
+    {
         $prefix = self::prefix($connection);
         if ($prefix === null) {
             return -1;
@@ -83,8 +91,8 @@ final class PendingFrame
             if ($error && $command === 'EVALSHA' && str_starts_with($error, 'NOSCRIPT ')) {
                 continue;
             }
-            if ($error || ! is_int($result)) {
-                throw new RuntimeException($error ?: 'Unknown outcome of Redis queue insertion.');
+            if ($error || (! is_int($result) && ! is_array($result))) {
+                throw new RuntimeException($error ?: 'Unknown outcome of Redis queue write.');
             }
 
             return $result;

@@ -56,6 +56,7 @@ final class IdQueue extends RedisQueue
     private bool $migrationWindow = false;
     private bool $inlinePush = false;
     private bool $inlineTags = false;
+    private ?array $completion = null;
     private bool $idleProbe = false;
     /** @var array<string, int> Consecutive empty polls, or a negative cooldown after an immediate miss. */
     private array $idlePolls = [];
@@ -65,6 +66,12 @@ final class IdQueue extends RedisQueue
     {
         $this->inlinePush = true;
         $this->inlineTags = $tags;
+    }
+
+    /** @internal Only the package's own completion binding may run with the ACK. */
+    public function enableInlineAck(array $completion): void
+    {
+        $this->completion = $completion;
     }
 
     public function setConfig(array $config)
@@ -608,6 +615,12 @@ final class IdQueue extends RedisQueue
 
     private function reservedEvent(string $name, object $event, Job $job): void
     {
+        $this->prepareReserved($name, $event, $job);
+        $this->event($name, $event);
+    }
+
+    private function prepareReserved(string $name, object $event, Job $job): void
+    {
         $data = array_replace($job->payload(), ['attempts' => $job->attempts()]);
         $snapshot = $this->lazyEvents ? $job->eventJson() : null;
         if ($snapshot !== null) {
@@ -617,7 +630,6 @@ final class IdQueue extends RedisQueue
             $event->payload->decoded = $data;
             $event->payload = new DashboardPayload($event->payload, $this->getConnectionName(), $name);
         }
-        $this->event($name, $event);
     }
 
     private function receipts(string $name): ?DashboardReceipts
@@ -658,11 +670,31 @@ final class IdQueue extends RedisQueue
         try {
             $name = $job->reservationQueue ?? $this->name($queue);
             $receipts = $this->receipts($name);
+            $inline = null;
+            if ($this->completion !== null && $this->horizon && ! $receipts && ! $job->hasFailed()
+                && $this->connection === config('horizon.use', 'default')) {
+                try {
+                    $event = (new JobDeleted($job, '{}'))->connection($this->getConnectionName())->queue($name);
+                    $this->prepareReserved($name, $event, $job);
+                    $inline = InlineAck::prepare($this->container, $this->completion, $this->getConnection(), $event);
+                } catch (Throwable) {
+                    // A dashboard outage must not prevent the ordinary ACK.
+                    // The normal listener will perform the update after it.
+                }
+                if ($inline === null) {
+                    unset($event);
+                }
+            }
             $job->acknowledged = $this->resolvedStore($name)->ack(
                 $job->member, $job->token, $receipts ? DashboardReceipts::header($job) : null,
-                $receipts ? $this->currentTime() + 60 : 0
+                $receipts ? $this->currentTime() + 60 : 0, $inline
             );
             if ($job->acknowledged && $this->horizon) {
+                if ($inline !== null) {
+                    $inline->dispatch($event, $this->container['events']);
+
+                    return;
+                }
                 $this->reservedEvent($name, new JobDeleted($job, '{}'), $job);
                 // For failures the separate JobFailed event runs after delete().
                 if (! $job->hasFailed()) {

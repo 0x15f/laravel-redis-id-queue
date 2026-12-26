@@ -115,10 +115,12 @@ $lazy = method_exists($queue, 'usesLazyDispatch') && $queue->usesLazyDispatch();
 
 
 def validate(row, expected, *, fingerprints=SOURCES, previous_delayed=False, packed_metadata=False,
-             extra_scripts=0):
+             extra_scripts=0, inline_metrics=None):
     case, repeat, version = expected
     client, delayed, tags, kind, size, encrypted = case
     baseline, tuned = version == 'v0.3.0', version == 'tuned'
+    if inline_metrics is None:
+        inline_metrics = tuned
     combined = not baseline and (not delayed or version != 'previous' or previous_delayed)
     calls = (N if combined else 2 * N) + extra_scripts
     scripts = (0, calls) if baseline and client == 'predis' else (calls, 0)
@@ -127,7 +129,7 @@ def validate(row, expected, *, fingerprints=SOURCES, previous_delayed=False, pac
             or row['n'] != N or row['completed'] != N or row['repository'] != r'IdQueue\DashboardRepository'
             or row['tagged'] != (tags != 'tagless') or row['monitored'] != (tags == 'monitored')
             or row['monitored_jobs'] != (N if tags == 'monitored' else 0)
-            or row['inline_push'] == baseline or row['lazy'] != tuned or row['inline_metrics'] != tuned
+            or row['inline_push'] == baseline or row['lazy'] != tuned or row['inline_metrics'] != inline_metrics
             or row['job_throughput'] != N or row['queue_throughput'] != N
             or row['compressed'] != (0 if size == 256 else N)
             or (row['enqueue_evalsha'], row['enqueue_eval']) != scripts):

@@ -393,7 +393,7 @@ LUA, 2, $this->base.':leases', $this->base.':bodies', $id, $token, $backup);
         }
     }
 
-    public function ack(string $id, string $token, ?string $receipt = null, int $due = 0): bool
+    public function ack(string $id, string $token, ?string $receipt = null, int $due = 0, ?InlineAck $inline = null): bool
     {
         $keys = [
             $this->base.':leases', $this->base.':reserved', $this->base.':bodies',
@@ -407,7 +407,7 @@ LUA, 2, $this->base.':leases', $this->base.':bodies', $id, $token, $backup);
             $args[] = $due;
         }
 
-        $result = Script::runArgs($this->redis, <<<'LUA'
+        $script = <<<'LUA'
 if redis.call('hget', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
 redis.call('hlen', KEYS[3])
 redis.call('hlen', KEYS[4])
@@ -428,7 +428,14 @@ redis.call('hdel', KEYS[3], ARGV[1])
 redis.call('hdel', KEYS[4], ARGV[1])
 if mirrored then redis.call('hdel', KEYS[5], ARGV[1]) end
 return 1
-LUA, count($keys), array_merge($keys, $args));
+LUA;
+        if ($inline !== null && $receipt === null) {
+            $accepted = $inline->run($this->redis, $script, $keys, $args);
+            if ($accepted !== null) {
+                return $accepted;
+            }
+        }
+        $result = Script::runArgs($this->redis, $script, count($keys), array_merge($keys, $args));
 
         if ($result === -1) {
             throw new RuntimeException("Missing queue body for {$id}. Cannot save a completion receipt.");

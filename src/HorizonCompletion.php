@@ -10,6 +10,9 @@ class HorizonCompletion extends MarkJobAsComplete
 {
     public function handle(JobDeleted $event)
     {
+        if (InlineAck::consume($event)) {
+            return;
+        }
         $payload = $event->payload;
         if ($payload instanceof DashboardPayload && $event->job instanceof Job
             && $this->jobs instanceof DashboardRepository && $this->tags instanceof HorizonTags

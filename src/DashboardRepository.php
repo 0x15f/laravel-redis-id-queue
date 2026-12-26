@@ -313,7 +313,8 @@ LUA, count($keys), array_merge($keys, $args));
      *
      * @param  array{string, string, string}|null  $metrics  Queue key, job key and elapsed milliseconds.
      */
-    public function completeWithTags(DashboardPayload $payload, HorizonTags $repository, ?array $metrics = null): bool
+    public function completeWithTags(DashboardPayload $payload, HorizonTags $repository, ?array $metrics = null,
+        ?InlineAck $ack = null): bool
     {
         $connection = $payload->connectionName;
         if (! $connection || ! $this->enabled($connection)) {
@@ -322,7 +323,7 @@ LUA, count($keys), array_merge($keys, $args));
 
         $tags = $payload->tags();
         $index = $payload->isSilenced() ? 'silenced_jobs' : 'completed_jobs';
-        if ($tags === [] && $metrics === null) {
+        if ($tags === [] && $metrics === null && $ack === null) {
             $this->finish($connection, $payload->queueName, $payload, $index, $this->completedJobExpires);
 
             return true;
@@ -336,7 +337,7 @@ LUA, count($keys), array_merge($keys, $args));
         $lookup = $tags === [] ? null : ($repository->tryEmptySet() ? [] : $tags);
         try {
             return $this->finish($connection, $payload->queueName, $payload, $index, $this->completedJobExpires,
-                tags: $lookup, metrics: $metrics);
+                tags: $lookup, metrics: $metrics, ack: $ack);
         } catch (\RuntimeException|\Predis\Response\ServerException $error) {
             // A Redis ACL selector can allow separate operations but reject
             // EVAL's expanded key list before running any Lua. Never retry
@@ -376,7 +377,7 @@ LUA, count($keys), array_merge($keys, $args));
      * needed and recheck the attempt in the same script as the index writes.
      */
     private function finish($connection, $queue, JobPayload $payload, string $index, int $ttl, $exception = null,
-        ?array $tags = null, ?array $metrics = null): bool
+        ?array $tags = null, ?array $metrics = null, ?InlineAck $ack = null): bool
     {
         $keys = [$payload->id(), $index, 'pending_jobs'];
         // Pass the dispatch marker on every completion. Only failures need
@@ -476,6 +477,9 @@ LUA
             $script = $combined;
             array_push($keys, $metrics[0], 'measured_queues', $metrics[1], 'measured_jobs');
             $args[] = $metrics[2];
+        }
+        if ($ack !== null) {
+            return $ack->stage($redis, $script, $keys, $args);
         }
         $result = Script::runArgs($redis, $script, count($keys), array_merge($keys, $args));
         if ($result === -1) {

@@ -103,6 +103,11 @@ final class ServiceProvider extends Provider
             throw new InvalidArgumentException('ID_QUEUE_INLINE_PUSH must be true or false.');
         }
 
+        if (! is_bool(config('id-queue.inline_ack', false))) {
+            throw new InvalidArgumentException('ID_QUEUE_INLINE_ACK must be true or false.');
+        }
+
+        $completion = null;
         $inlineTags = false;
         if (class_exists(\Laravel\Horizon\Repositories\RedisJobRepository::class)) {
             $this->app->bind(\Laravel\Horizon\Listeners\MarshalFailedEvent::class, HorizonFailure::class);
@@ -145,6 +150,9 @@ final class ServiceProvider extends Provider
                         } else {
                             $this->app->bind($listener, HorizonCompletion::class);
                         }
+                        if (config('id-queue.inline_ack') === true) {
+                            $completion = [$this->app->getBindings()[$listener]['concrete'], $binding ?? null];
+                        }
                     }
                 }
                 $this->app->extend(\Laravel\Horizon\Contracts\TagRepository::class, function ($tags) {
@@ -175,8 +183,8 @@ final class ServiceProvider extends Provider
         }
 
         foreach (['redis-id', 'horizon-id'] as $driver) {
-            $queues->addConnector($driver, fn () => new class($inlineTags) implements ConnectorInterface {
-                public function __construct(private bool $inlineTags) {}
+            $queues->addConnector($driver, fn () => new class($inlineTags, $completion) implements ConnectorInterface {
+                public function __construct(private bool $inlineTags, private ?array $completion) {}
 
                 public function connect(array $config)
                 {
@@ -221,6 +229,10 @@ final class ServiceProvider extends Provider
                         && $config['driver'] === 'horizon-id' && config('id-queue.dashboard') === true
                         && ! Framework::isCluster($transport)) {
                         $queue->enableInlinePush($this->inlineTags);
+                    }
+                    if ($this->completion !== null && $config['driver'] === 'horizon-id'
+                        && empty($config['dashboard_receipts']) && ! Framework::isCluster($transport)) {
+                        $queue->enableInlineAck($this->completion);
                     }
                     $queue->setConfig($config);
 

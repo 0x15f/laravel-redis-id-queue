@@ -10,10 +10,7 @@ use Illuminate\Redis\Connections\Connection;
 use Laravel\Horizon\JobPayload;
 use Laravel\Horizon\Events\JobPending;
 use Laravel\Horizon\Listeners\StoreJob;
-use Predis\Client;
-use Predis\Connection\NodeConnectionInterface;
 use Predis\Response\ServerException;
-use Redis;
 use RuntimeException;
 use WeakMap;
 
@@ -22,9 +19,6 @@ final class InlinePush
 {
     /** @var WeakMap<DashboardPayload, self>|null */
     private static ?WeakMap $pending = null;
-
-    /** @var WeakMap<object, array{string, ?string, float}>|null */
-    private static ?WeakMap $proofs = null;
 
     /** @var WeakMap<object, int>|null -1 requests membership checks, positive values back off after denial. */
     private static ?WeakMap $probes = null;
@@ -107,87 +101,14 @@ final class InlinePush
         return true;
     }
 
-    /**
-     * A matching Laravel connection name alone does not prove co-location.
-     * Set a random short-lived key through Horizon. Verify it through the
-     * queue inside the same script, before writing either copy of the frame.
-     */
-    private function proof(string $prefix): ?string
-    {
-        $client = $this->dashboard->client();
-        self::$proofs ??= new WeakMap;
-        $now = microtime(true);
-        [$previous, $key, $until] = self::$proofs[$client] ?? [null, null, 0];
-        if ($previous === $prefix && $now < $until) {
-            return $key;
-        }
-
-        $key = $prefix.'idq:inline:'.bin2hex(random_bytes(16));
-        // Back off if a selector denies SET or an operator removes the key.
-        // The marker is disposable and does not contain any job data.
-        self::$proofs[$client] = [$prefix, null, $now + 110];
-        try {
-            if ($client instanceof Redis) {
-                $ok = $client->rawCommand('SET', $key, '1', 'NX', 'EX', 120);
-            } else {
-                $ok = $client->executeRaw(['SET', $key, '1', 'NX', 'EX', 120], $failed);
-                if ($failed) {
-                    return null;
-                }
-            }
-        } catch (\RedisException|ServerException $error) {
-            if (! str_starts_with($error->getMessage(), 'NOPERM ')) {
-                throw $error;
-            }
-
-            return null;
-        }
-        if ($ok !== true && $ok !== 'OK') {
-            return null;
-        }
-        self::$proofs[$client] = [$prefix, $key, $now + 110];
-
-        return $key;
-    }
-
     private function keys(Connection $redis): ?array
     {
-        $prefix = PendingFrame::key($this->dashboard, '');
-        if ($prefix === null || PendingFrame::key($redis, '') === null) {
+        $shared = InlineConnection::shared($redis, $this->dashboard);
+        if ($shared === null) {
             return null;
         }
-
-        $queue = $redis->client();
+        [$prefix, $proof] = $shared;
         $history = $this->dashboard->client();
-        if ($queue::class !== $history::class) {
-            return null;
-        }
-        if ($queue instanceof Redis) {
-            if ($queue->getHost() !== $history->getHost() || $queue->getPort() !== $history->getPort()
-                || $queue->getDBNum() !== $history->getDBNum()
-                || ! method_exists($queue, 'getAuth') || $queue->getAuth() !== $history->getAuth()
-                || $queue->getMode() !== Redis::ATOMIC || $history->getMode() !== Redis::ATOMIC) {
-                return null;
-            }
-        } elseif ($queue instanceof Client) {
-            if (! $queue->getConnection() instanceof NodeConnectionInterface
-                || ! $history->getConnection() instanceof NodeConnectionInterface) {
-                return null;
-            }
-            $a = $queue->getConnection()->getParameters();
-            $b = $history->getConnection()->getParameters();
-            foreach (['scheme', 'host', 'port', 'path', 'database', 'username', 'password'] as $field) {
-                if (($a->$field ?? null) !== ($b->$field ?? null)) {
-                    return null;
-                }
-            }
-        }
-
-        $proof = $this->proof($prefix);
-
-        if ($proof === null) {
-            return null;
-        }
         $keys = [$prefix.$this->keys[0], $prefix.$this->keys[1], $prefix.$this->keys[2], $proof];
         if ($this->tags) {
             if ((self::$probes[$history] ?? 0) > 0) {
@@ -306,8 +227,7 @@ LUA;
                 if ($result !== -1) {
                     return $result;
                 }
-                [$prefix, , $until] = self::$proofs[$client];
-                self::$proofs[$client] = [$prefix, null, $until];
+                InlineConnection::forget($this->dashboard);
             }
         } catch (RuntimeException|ServerException $error) {
             // Only a definite key-list rejection precedes all writes. A Lua

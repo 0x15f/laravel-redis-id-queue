@@ -36,6 +36,8 @@ For [IQ4 metadata](docs/Metadata.md#rollout), first verify that every reader rep
 
 The next worker that polls after `retry_after` can move an expired reservation back to the ready list. Each new reservation has a different token. Redis checks that token on release and acknowledgement. A worker that lost its reservation can still finish an external operation. Use an application-level idempotency key for operations such as charging an invoice.
 
+With [inline acknowledgement](docs/InlineAck.md), a successful lease removal can share a Redis script with dashboard completion. A reported error after acknowledgement means Redis has removed the job. Check the business result and Horizon history before taking any action. A disconnect may leave the outcome unknown. Never assume that a missing dashboard entry means a handler needs to run again. Receipt-backed queues keep the separate writes and repair path.
+
 Keep `block_for` at its default of `null` or choose a finite positive interval. An indefinitely blocked worker may miss the time a delayed job becomes eligible. Each poll moves up to `migration_batch_size` jobs per sorted set (default 100). Horizon receives the bodies for those migrations. Lower the batch size if large retries cause memory spikes.
 
 Leave `ID_QUEUE_NOTIFY=true` if **any** consumer of the same physical queue uses a positive `block_for`. The [polling rollout](docs/Notifications.md#rollout-and-rollback) explains how to change this safely. The length of `:notify` is never a reliable backlog count.

@@ -1,5 +1,7 @@
 # Inline Horizon metrics
 
+These measurements use a separate acknowledgement. [Inline acknowledgement](InlineAck.md) can save one more worker request on shared standalone Redis and moves the timer sample ahead of lease removal.
+
 For short jobs the worker can save one Redis round trip by writing queue and job metrics in the same script as dashboard completion. With this option on, median throughput rose **7.49%** over [the previous build](Completion.md) and **32.79%** over v0.3.0 using the default frame format. The option ships **off** because Horizon will report shorter runtimes.
 
 ## When to enable it
