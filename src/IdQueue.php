@@ -4,7 +4,7 @@ namespace IdQueue;
 
 use IdQueue\Compatibility\Framework;
 use IdQueue\Compatibility\InspectsQueues;
-use Illuminate\Queue\Attributes\Delay;
+use Illuminate\Queue\Attributes;
 use Illuminate\Queue\InvalidPayloadException;
 use Illuminate\Queue\RedisQueue;
 use Illuminate\Support\Collection;
@@ -25,6 +25,27 @@ final class IdQueue extends RedisQueue
 {
     use InspectsQueues;
     use ReadsLegacyQueues;
+
+    private const MAGIC_ACCESS = 1;
+    // Keep the empty-class shortcut exclusive to classes with no attributes.
+    private const OTHER_ATTRIBUTE = 1 << 10;
+
+    // One integer per job class, regardless of how many attributes it declares.
+    // New Laravel settings automatically use the framework's lookup.
+    private const ATTRIBUTE_BITS = [
+        Attributes\Backoff::class => 1 << 1,
+        Attributes\CountCrashesAsExceptions::class => 1 << 2,
+        Attributes\Delay::class => 1 << 3,
+        Attributes\DeleteWhenMissingModels::class => 1 << 4,
+        Attributes\FailOnTimeout::class => 1 << 5,
+        Attributes\MaxExceptions::class => 1 << 6,
+        Attributes\RetryFor::class => 1 << 7,
+        Attributes\Timeout::class => 1 << 8,
+        Attributes\Tries::class => 1 << 9,
+    ];
+
+    /** @var array<class-string, int> */
+    private static array $jobAttributes = [];
 
     private Codec $codec;
     private bool $horizon;
@@ -91,23 +112,18 @@ final class IdQueue extends RedisQueue
     }
 
     /**
-     * Laravel looks up several queue attributes per dispatch. Only skip a
-     * lookup when the class hierarchy has no attributes or magic accessors
-     * and this particular instance doesn't have the requested property.
-     * Never retain a job, its property values or its attribute instances.
+     * Skip missing settings only. Let Laravel resolve actual attributes,
+     * instance properties and magic accessors on every dispatch.
      */
     protected function getAttributeValue($target, string $attributeClass, ?string $property = null, $default = null)
     {
-        static $plain = [];
         if (is_object($target)) {
-            $class = $target::class;
-            if (! isset($plain[$class])) {
-                if (count($plain) >= 128) {
-                    $plain = [];
-                }
-                $plain[$class] = self::plainJobClass($class);
-            }
-            if ($plain[$class] && ! property_exists($target, $property ?? '')) {
+            $mask = self::$jobAttributes[$target::class] ?? self::indexJobAttributes($target::class);
+
+            $missing = ! $mask || (isset(self::ATTRIBUTE_BITS[$attributeClass])
+                && ($mask & (self::MAGIC_ACCESS | self::ATTRIBUTE_BITS[$attributeClass])) === 0);
+
+            if ($missing && ! property_exists($target, $property ?? '')) {
                 return $default;
             }
         }
@@ -115,24 +131,37 @@ final class IdQueue extends RedisQueue
         return parent::getAttributeValue($target, $attributeClass, $property, $default);
     }
 
-    private static function plainJobClass(string $class): bool
+    protected function getAttributeInstance($target, string $attributeClass, ?\ReflectionClass &$declaringClass = null)
     {
-        $type = new \ReflectionClass($class);
-        if ($type->hasMethod('__isset') || $type->hasMethod('__get')) {
-            return false;
+        if (is_object($target) && isset(self::$jobAttributes[$target::class], self::ATTRIBUTE_BITS[$attributeClass])
+            && ! (self::$jobAttributes[$target::class] & self::ATTRIBUTE_BITS[$attributeClass])) {
+            return null;
         }
+
+        return parent::getAttributeInstance($target, $attributeClass, $declaringClass);
+    }
+
+    private static function indexJobAttributes(string $class): int
+    {
+        static $bits;
+        $bits ??= array_change_key_case(self::ATTRIBUTE_BITS);
+        $type = new \ReflectionClass($class);
+        $mask = $type->hasMethod('__isset') || $type->hasMethod('__get') ? self::MAGIC_ACCESS : 0;
+
         do {
-            if ($type->getAttributes()) {
-                return false;
-            }
-            foreach ($type->getTraits() as $trait) {
-                if ($trait->getAttributes()) {
-                    return false;
+            // Match Laravel's search through each class and its direct traits.
+            foreach ([$type, ...$type->getTraits()] as $source) {
+                foreach ($source->getAttributes() as $attribute) {
+                    $mask |= $bits[strtolower($attribute->getName())] ?? self::OTHER_ATTRIBUTE;
                 }
             }
         } while ($type = $type->getParentClass());
 
-        return true;
+        if (count(self::$jobAttributes) >= 128) {
+            self::$jobAttributes = [];
+        }
+
+        return self::$jobAttributes[$class] = $mask;
     }
 
     protected function createPayloadArray($job, $queue, $data = '')
@@ -306,7 +335,7 @@ final class IdQueue extends RedisQueue
     {
         foreach ($jobs as $job) {
             $delay = is_object($job) && method_exists(RedisQueue::class, 'getAttributeValue')
-                ? $this->getAttributeValue($job, Delay::class, 'delay')
+                ? $this->getAttributeValue($job, Attributes\Delay::class, 'delay')
                 : ($job->delay ?? null);
             $delay === null
                 ? $this->push($job, $data, $queue)

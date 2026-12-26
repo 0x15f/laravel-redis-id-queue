@@ -27,7 +27,7 @@ def plan():
 def run(args):
     roots = dict(zip(VERSIONS, (args.baseline, args.previous, performance.HERE.parent), strict=True))
     for version, root in roots.items():
-        if performance.fingerprint(root) != counters.DISPATCH[version]:
+        if performance.fingerprint(root) != args.sources[version]:
             raise ValueError('Unexpected source for ' + version)
     with args.raw.open('x') as out:
         for trial, version, order in plan():
@@ -35,7 +35,7 @@ def run(args):
                        args.horizon, roots[version], order]
             result = subprocess.check_output(command, text=True)
             for item in map(json.loads, result.splitlines()):
-                item.update(version=version, trial=trial, source_sha256=counters.DISPATCH[version])
+                item.update(version=version, trial=trial, source_sha256=args.sources[version])
                 print(json.dumps(item, separators=(',', ':')), file=out)
 
 
@@ -46,7 +46,7 @@ def summarize(args):
     with args.raw.open() as source:
         for (trial, version, job), row in zip(cases, map(json.loads, source), strict=True):
             if ((row['trial'], row['version'], row['class']) != (trial, version, job)
-                    or row['source_sha256'] != counters.DISPATCH[version] or row['iterations'] != 3000
+                    or row['source_sha256'] != args.sources[version] or row['iterations'] != 3000
                     or min(row['cpu'], row['elapsed'], row['peak']) <= 0):
                 raise ValueError('Invalid sample for ' + job)
             groups[job, version].append((row['cpu'] / row['iterations'], row['iterations'] * 1e9 / row['elapsed'],
@@ -66,7 +66,9 @@ if __name__ == '__main__':
     parser.add_argument('--horizon', type=Path)
     parser.add_argument('--baseline', type=Path)
     parser.add_argument('--previous', type=Path)
+    parser.add_argument('--attributes', action='store_true', help='Compare current payload creation with v0.3.0 and 89174d1')
     args = parser.parse_args()
+    args.sources = counters.ATTRIBUTES if args.attributes else counters.DISPATCH
     if args.horizon:
         if not args.baseline or not args.previous:
             parser.error('Provide --baseline and --previous for a live run')

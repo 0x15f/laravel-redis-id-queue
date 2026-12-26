@@ -2,7 +2,7 @@
 
 Run the commands from the repository root in one Bash session. The [recorded results](BENCHMARK.md) can be rebuilt offline with Python 3.10+ and its standard library. A fresh run also needs PHP, Testbench and isolated Redis instances.
 
-For the latest comparison, reproduce [Laravel dispatch costs](docs/DispatchCost.md#reproduce). This includes an independent repeat of the monitored workloads and a separate PHP payload benchmark.
+Reproduce [jobs with attributes and magic getters](docs/Attributes.md#reproduce) to measure Horizon traffic, PHP payload creation and worker heap growth. The [earlier dispatch comparison](docs/DispatchCost.md#reproduce) covers jobs without those attributes and includes an independent repeat of the monitored workloads.
 
 See also [IQ4 metadata and encrypted packing](docs/Metadata.md#reproduce), [polling and wake-ups](docs/Notifications.md#reproduce), [queue delivery and JSON encoding](docs/Delivery.md#reproduce), [Horizon history](docs/History.md#reproduce) and [sparse attempt counters](docs/Counters.md#reproduce). Earlier comparisons cover [successful jobs and replication](docs/Success.md#reproduce), [migration payload reuse](docs/Reservations.md#reproduce), [full-job replication](docs/Replication.md#reproduce), [queue and Horizon measurements](docs/Redis.md#reproduce), [migration with a replica](docs/MigrationCosts.md#reproduce) and [small job threshold tests](docs/Thresholds.md#reproduce).
 

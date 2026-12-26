@@ -1,5 +1,7 @@
 # CPU cost of dispatching Laravel jobs
 
+This report covers `89174d1`. The [follow-up on annotated jobs](Attributes.md) replaces the boolean cache described here and measures the cost for plain jobs again.
+
 The driver now skips repeated attribute lookups when a job class, its parents and their direct traits have no attributes and the job has no magic getter or `__isset`. Each lookup still checks the current instance. If the requested property exists, Laravel decides its value. This keeps changes to tries, delay and timeout visible when the next job uses the same class. The worker retains a boolean for each of up to 128 class names and clears that table before adding another class. It stores no job objects or resolved settings.
 
 The [IQ4 writer](Metadata.md) now builds the ordered list first and replaces its data entry there. The previous writer also copied the associative payload. Jobs with an unrecognized layout skip the extra reference scan and keep their existing format. No new flag or wire version is required. Readers of IQ4 still need the [reader-first rollout](Metadata.md#rollout).

@@ -52,6 +52,13 @@ DISPATCH = {
 }
 DISPATCH['previous-both'] = DISPATCH['previous']
 DISPATCH['current-both'] = DISPATCH['current']
+ATTRIBUTES = {
+    'v0.3.0': SOURCES['v0.3.0'],
+    'previous': DISPATCH['current'],
+    'current': 'f89ef1d29fc0d1469dcaf78ae9b4b6c8ce2a5e7282597a1d2539ebe9e549a3ae',
+}
+ATTRIBUTES['previous-both'] = ATTRIBUTES['previous']
+ATTRIBUTES['current-both'] = ATTRIBUTES['current']
 HISTORY_CASES = [
     ('catalog', 256, 150, False),
     ('catalog', 4096, 100, False),
@@ -71,6 +78,11 @@ def plan(args):
         orders = list(permutations(DELIVERY))
     else:
         orders = [[versions[(pos + i) % 4] for pos in (0, 1, 3, 2)] for i in range(4)]
+    if args.attribute_retest:
+        for repeat, order in enumerate(orders, 1):
+            for version in order:
+                yield 'predis', 'catalog', 4096, 400, True, repeat, version, False
+        return
     for client in ('phpredis', 'predis'):
         for kind, size, count, monitored in cases:
             for encrypted in (False, True):
@@ -92,7 +104,7 @@ def prepare(source, target, version, sources):
             if php.count(hook) != 1:
                 raise ValueError('Expected one queue configuration')
             php = php.replace(hook, hook + " 'notify' => getenv('BENCH_QUIET') !== '1',")
-        if sources is METADATA or sources is DISPATCH:
+        if sources is METADATA or sources is DISPATCH or sources is ATTRIBUTES:
             # Count the frame versions during the existing untimed replay.
             changes = {
                 "'compress_encrypted' => true,": """'compress_encrypted' => true,
@@ -105,7 +117,7 @@ def prepare(source, target, version, sources):
     $frame_bytes += strlen($bytes);""",
                 "'compressed_sample', 'enqueue'": "'compressed_sample', 'frames', 'frame_bytes', 'enqueue'",
             }
-            if sources is DISPATCH:
+            if sources is DISPATCH or sources is ATTRIBUTES:
                 changes.update({
                     '$frames = [];': '$frames = $iq4_modes = [];',
                     '$frame_bytes += strlen($bytes);': """$frame_bytes += strlen($bytes);
@@ -114,6 +126,37 @@ def prepare(source, target, version, sources):
         $iq4_modes[$modeByte] = ($iq4_modes[$modeByte] ?? 0) + 1;
     }""",
                     "'frames', 'frame_bytes'": "'frames', 'frame_bytes', 'iq4_modes'",
+                })
+            if sources is ATTRIBUTES:
+                job = r'class CompressionBenchJob implements \Illuminate\Contracts\Queue\ShouldQueue'
+                changes.update({
+                    job: r"""#[\Illuminate\Queue\Attributes\Tries(4)]
+#[\Illuminate\Queue\Attributes\Timeout(12)]
+""" + job,
+                    '    public function tags(): array': """    public function __isset(string $name): bool
+    {
+        return $name === 'maxExceptions';
+    }
+
+    public function __get(string $name): ?int
+    {
+        return $name === 'maxExceptions' ? 2 : null;
+    }
+
+    public function tags(): array""",
+                    '$iq4_modes = [];': '$iq4_modes = $attributes = [];',
+                    "$command = $decoded['data']['command'];": """$command = $decoded['data']['command'];
+    $settings = [$decoded['maxTries'], $decoded['timeout'], $decoded['maxExceptions']];
+    if ($settings !== [4, 12, 2]) {
+        throw new RuntimeException('Incorrect queue or Horizon job settings');
+    }
+    $keySettings = json_encode($settings, JSON_THROW_ON_ERROR);
+    $attributes[$keySettings] = ($attributes[$keySettings] ?? 0) + 1;""",
+                    "'iq4_modes', 'enqueue'": "'iq4_modes', 'attributes', 'enqueue'",
+                    '            $index++;': """            if ($check && [$payload['maxTries'], $payload['timeout'], $payload['maxExceptions']] !== [4, 12, 2]) {
+                throw new RuntimeException('Incorrect completed Horizon job settings');
+            }
+            $index++;""",
                 })
             for marker, replacement in changes.items():
                 if php.count(marker) != 1:
@@ -140,7 +183,7 @@ foreach (['created_at', 'updated_at'] as $field) {
     return script, digest
 
 
-def check_frames(row, dispatch_cost=False):
+def check_frames(row, dispatch_cost=False, attributes=False):
     if row['version'] in ('compact', 'both', 'previous-both', 'current-both'):
         version = 4
     elif row['encrypted'] and row['version'] == 'packed':
@@ -156,6 +199,8 @@ def check_frames(row, dispatch_cost=False):
         modes = {('7' if row['encrypted'] else '5'): row['n']} if version == 4 else []
         if row['iq4_modes'] != modes:
             raise ValueError(f"Unexpected {row['version']} IQ4 mode counts: {row['iq4_modes']}")
+    if attributes and row.get('attributes') != {'[4,12,2]': row['n']}:
+        raise ValueError(f"Unexpected {row['version']} job settings: {row.get('attributes')}")
 
 
 def run(args):
@@ -201,7 +246,7 @@ def run(args):
             row.update(version=version, source_sha256=digest,
                        memory=[json.loads(line) for line in result.stderr.splitlines()])
             if args.metadata or args.dispatch_cost:
-                check_frames(row, args.dispatch_cost)
+                check_frames(row, args.dispatch_cost, args.attributes)
             print(json.dumps(row, separators=(',', ':')), file=out, flush=True)
             print(client, kind, size, count, encrypted, repeat, version, flush=True)
 
@@ -263,7 +308,7 @@ def summarize(args):
                     raise ValueError('Unexpected notification list')
                 data.update(notify_B=tokens/n)
             if args.metadata or args.dispatch_cost:
-                check_frames(row, args.dispatch_cost)
+                check_frames(row, args.dispatch_cost, args.attributes)
                 data.update(frame_B=row['frame_bytes']/n)
             if args.dispatch_cost:
                 enqueue = row['enqueue']
@@ -306,15 +351,21 @@ if __name__ == '__main__':
     mode.add_argument('--metadata', action='store_true', help='Compare compact metadata with and without encrypted packing')
     mode.add_argument('--dispatch-cost', action='store_true', help='Compare dispatch and IQ4 costs with v0.3.0 and 16a2eb3')
     mode.add_argument('--dispatch-retest', action='store_true', help='Repeat the monitored dispatch cases with larger batches')
+    mode.add_argument('--attributes', action='store_true', help='Compare attributed jobs with v0.3.0 and 89174d1')
+    mode.add_argument('--attribute-retest', action='store_true', help='Repeat the encrypted 4 KiB Predis case in larger batches')
     args = parser.parse_args()
-    if args.dispatch_retest:
+    if args.attribute_retest:
+        args.attributes = True
+    if args.dispatch_retest or args.attributes:
         args.dispatch_cost = True
+    if args.dispatch_retest:
         HISTORY_CASES = [('catalog', 4096, 375, True)]
     if args.tag_retest:
         args.history = True
         HISTORY_CASES = [('catalog', 4096, 375, True)]
-    args.sources = (DISPATCH if args.dispatch_cost else METADATA if args.metadata else NOTIFICATIONS if args.notifications
-                    else DELIVERY if args.delivery else HISTORY if args.history else SOURCES)
+    args.sources = (ATTRIBUTES if args.attributes else DISPATCH if args.dispatch_cost else METADATA if args.metadata
+                    else NOTIFICATIONS if args.notifications else DELIVERY if args.delivery else HISTORY if args.history
+                    else SOURCES)
     if args.horizon:
         if args.notifications and not args.before_delivery:
             parser.error('Provide 1be184a with --before-delivery')

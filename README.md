@@ -31,7 +31,7 @@ Encrypted compression adds CPU work on dispatch, reservation and dashboard reads
 
 **Large jobs on PHP 8.4+** can [defer Horizon event JSON](docs/Worker.md) when listeners only read metadata. Leave this off if listeners routinely inspect the full JSON or cast payload objects to arrays. The Redis data format stays the same.
 
-The [dispatch benchmarks](docs/DispatchCost.md) compare CPU, memory, throughput and Redis traffic against v0.3.0 for monitored and unmonitored queues. See [successful jobs and replication](docs/Success.md) for earlier results. The [migration benchmarks](docs/Reservations.md), [compression thresholds](docs/Thresholds.md) and [validation report](docs/Validation.md) cover delayed jobs, small payloads and failover.
+The [Horizon benchmarks](docs/Attributes.md) compare CPU, memory, throughput and Redis traffic against v0.3.0 for monitored and unmonitored queues. They also measure the cost of building payloads for jobs with attributes, properties or magic getters. See [earlier dispatch results](docs/DispatchCost.md) and [successful jobs and replication](docs/Success.md) for other workloads. The [migration benchmarks](docs/Reservations.md), [compression thresholds](docs/Thresholds.md) and [validation report](docs/Validation.md) cover delayed jobs, small payloads and failover.
 
 ## Requirements
 

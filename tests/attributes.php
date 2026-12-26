@@ -30,6 +30,51 @@ class TraitJob
     use QueueSettings;
 }
 
+// Reflection's attribute filter ignores case, even when the declaration
+// uses a different spelling from the framework's canonical class name.
+#[\Illuminate\Queue\Attributes\tRiEs(9)]
+trait MixedCaseSettings {}
+
+class TraitParent
+{
+    use MixedCaseSettings;
+}
+
+#[\Illuminate\Queue\Attributes\tImEoUt(30)]
+class TraitChild extends TraitParent {}
+
+#[Attribute(Attribute::TARGET_CLASS)]
+class CustomSetting
+{
+    public function __construct(public int $value) {}
+}
+
+#[CustomSetting(7)]
+class CustomJob {}
+
+class ChangingJob extends TraitChild
+{
+    public array $calls = [];
+    private array $probes = [];
+
+    public function __construct(public ?int $setting) {}
+
+    public function __isset(string $name): bool
+    {
+        $this->calls[] = ['isset', $name];
+        $this->probes[$name] = ($this->probes[$name] ?? 0) + 1;
+
+        return $this->probes[$name] % 2 === 0;
+    }
+
+    public function __get(string $name): ?int
+    {
+        $this->calls[] = ['get', $name];
+
+        return $this->setting;
+    }
+}
+
 #[Timeout(120)]
 #[Backoff(1, 10)]
 #[RetryFor(minutes: 2)]
@@ -105,6 +150,7 @@ $compare = static function (object $job) use ($stock, $driver, $expected, $actua
         MaxExceptions::class => 'maxExceptions',
         DeleteWhenMissingModels::class => 'deleteWhenMissingModels',
         CountCrashesAsExceptions::class => 'countCrashesAsExceptions',
+        CustomSetting::class => 'customSetting',
         // RetryFor normally has a null property name. Use its equivalent
         // empty string for an actual empty key to avoid PHP 8.5's null offset warning.
         RetryFor::class => property_exists($job, '') ? '' : null,
@@ -112,7 +158,8 @@ $compare = static function (object $job) use ($stock, $driver, $expected, $actua
         foreach ([null, 'fallback'] as $default) {
             $want = $expected->invoke($stock, $copy, $attribute, $property, $default);
             $got = $actual->invoke($driver, $job, $attribute, $property, $default);
-            if ($want !== $got || ($job instanceof MagicJob && $job->calls !== $copy->calls)) {
+            if ($want !== $got || (($job instanceof MagicJob || $job instanceof ChangingJob)
+                && $job->calls !== $copy->calls)) {
                 throw new RuntimeException($job::class." differs from Laravel for $attribute");
             }
             $checks++;
@@ -149,6 +196,28 @@ $compare($dynamic);
 $compare(new MagicJob);
 $compare(new MagicJob);
 $compare(new GetterJob);
+
+// Load the canonical spellings first on case-sensitive PSR-4 filesystems.
+if (! class_exists(Tries::class) || ! class_exists(Timeout::class)) {
+    throw new RuntimeException('Missing queue attribute classes');
+}
+$compare(new TraitChild);
+$compare(new CustomJob);
+$first = new ChangingJob(null);
+$second = new ChangingJob(42);
+$compare($first);
+$compare($second);
+$first->setting = 0;
+$second->setting = null;
+$compare($second);
+$compare($first);
+$compare($second);
+$firstRef = WeakReference::create($first);
+$secondRef = WeakReference::create($second);
+unset($first, $second);
+if ($firstRef->get() || $secondRef->get()) {
+    throw new RuntimeException('Attribute lookup retained a job with magic accessors');
+}
 
 // Long-lived workers must not hold onto a job after looking up its settings.
 $probe = new PropertyJob;
