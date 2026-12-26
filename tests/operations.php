@@ -75,7 +75,7 @@ config([
     'app.key' => 'base64:'.base64_encode(random_bytes(32)),
     'queue.connections.preflight' => [
         'driver' => 'redis-id', 'connection' => 'default', 'queue' => 'preflight',
-        'notify' => false, 'compact_metadata' => true,
+        'notify' => false, 'compact_metadata' => true, 'lazy_dispatch' => true,
         'codec' => 'zstd', 'pack_encrypted' => true, 'compress_encrypted' => false, 'lazy_events' => true,
     ],
 ]);
@@ -86,6 +86,7 @@ verify($checked['notify'] === false && array_key_exists('block_for', $checked) &
     'Incorrect worker notification policy');
 verify($checked['readable_frame_versions'] === [1, 2, 3, 4] && $checked['compact_metadata'] === true,
     'Incorrect IQ4 capabilities');
+verify($checked['lazy_dispatch'] === \IdQueue\DispatchEvents::supported(), 'Incorrect Laravel event capability');
 verify($checked['pack_encrypted']
     && ! $checked['lazy_events'] && $checked['packable_envelope'] && ! $checked['compress_encrypted'], 'Unexpected packing capabilities');
 

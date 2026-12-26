@@ -5,6 +5,8 @@ namespace IdQueue;
 use IdQueue\Compatibility\Framework;
 use IdQueue\Compatibility\InspectsQueues;
 use Illuminate\Queue\Attributes;
+use Illuminate\Queue\Events\JobQueued;
+use Illuminate\Queue\Events\JobQueueing;
 use Illuminate\Queue\InvalidPayloadException;
 use Illuminate\Queue\RedisQueue;
 use Illuminate\Support\Collection;
@@ -50,6 +52,7 @@ final class IdQueue extends RedisQueue
     private Codec $codec;
     private bool $horizon;
     private bool $lazyEvents;
+    private bool $lazyDispatch = false;
     private bool $inlinePush = false;
 
     /** @internal */
@@ -71,6 +74,7 @@ final class IdQueue extends RedisQueue
         $this->configureMigration($config);
         $this->horizon = $config['driver'] === 'horizon-id';
         $this->lazyEvents = PHP_VERSION_ID >= 80400 && ($config['lazy_events'] ?? false);
+        $this->lazyDispatch = ! $this->writeLegacy && ($config['lazy_dispatch'] ?? false) && DispatchEvents::supported();
         $this->codec = Codec::forConnection($config);
 
         return $this;
@@ -212,6 +216,37 @@ final class IdQueue extends RedisQueue
         return $this->dispatchToStore($job, $data, $queue, $delay);
     }
 
+    public function usesLazyDispatch(): bool
+    {
+        return $this->lazyDispatch;
+    }
+
+    // The framework still owns transaction callbacks, rollback and event order.
+    // Only replace the two string-consuming steps for deferred snapshots.
+    protected function raiseJobQueueingEvent($queue, $job, $payload, $delay)
+    {
+        if (! $payload instanceof EventJson) {
+            parent::raiseJobQueueingEvent($queue, $job, $payload, $delay);
+        } elseif ($this->container->bound('events')) {
+            $delay = $delay === null ? null : $this->secondsUntil($delay);
+            $this->container['events']->dispatch(DispatchEvents::make(
+                new JobQueueing($this->connectionName, $queue, $job, '', $delay), $payload
+            ));
+        }
+    }
+
+    protected function raiseJobQueuedEvent($queue, $jobId, $job, $payload, $delay)
+    {
+        if (! $payload instanceof EventJson) {
+            parent::raiseJobQueuedEvent($queue, $jobId, $job, $payload, $delay);
+        } elseif ($this->container->bound('events')) {
+            $delay = $delay === null ? null : $this->secondsUntil($delay);
+            $this->container['events']->dispatch(DispatchEvents::make(
+                new JobQueued($this->connectionName, $queue, $jobId, $job, '', $delay), $payload
+            ));
+        }
+    }
+
     private function dispatchToStore($job, $data, $queue, $delay)
     {
         $key = $this->getQueue($queue);
@@ -224,17 +259,19 @@ final class IdQueue extends RedisQueue
             // Only scalar metadata can safely pass through the splice path.
             // In particular, never invoke a hook's JsonSerializable object twice.
             $command = is_array($value['data'] ?? null) ? ($value['data']['command'] ?? null) : null;
-            $reuse = is_string($command) && strlen($command) >= 16384 && ! str_starts_with($command, 'O:')
+            $reuse = is_string($command) && strlen($command) >= 16384
+                && ($this->lazyDispatch || ! str_starts_with($command, 'O:'))
                 ? self::canReusePayload($value) : null;
             unset($command);
-            $json = $reuse ? EventJson::encode($value, throw: false) : json_encode($value, JSON_UNESCAPED_UNICODE);
+            $json = $this->lazyDispatch && $reuse ? EventJson::capture($value, JSON_UNESCAPED_UNICODE) : null;
+            $json ??= $reuse ? EventJson::encode($value, throw: false) : json_encode($value, JSON_UNESCAPED_UNICODE);
             if ($json === false) {
                 throw new InvalidPayloadException(sprintf(
                     'Unable to JSON encode payload for job [%s] on queue [%s]. Error (%d): %s',
                     $value['displayName'] ?? 'unknown', $key, json_last_error(), json_last_error_msg()
                 ), $value);
             }
-            if (strlen($json) >= 4096 && ($reuse ?? self::canReusePayload($value))) {
+            if ($json instanceof EventJson || (strlen($json) >= 4096 && ($reuse ?? self::canReusePayload($value)))) {
                 $decoded = $value;
             }
             unset($value);
@@ -249,8 +286,7 @@ final class IdQueue extends RedisQueue
                 }
             );
         } finally {
-            // A transaction can retain the callback until commit. Keep just
-            // Laravel's JSON snapshot in that case, and let it decide timing.
+            // After commit, rebuild from the immutable snapshot alone.
             $decoded = null;
         }
     }
@@ -289,6 +325,9 @@ final class IdQueue extends RedisQueue
         // Release the callback's copy before Horizon adds tags and timestamps.
         $value = $decoded;
         $decoded = null;
+        if ($json instanceof EventJson) {
+            $json = $value === null ? $json->value() : null;
+        }
         if ($this->horizon) {
             $reuseJson = $value !== null;
             $prepared = new PendingPayload($reuseJson ? '{}' : $json);

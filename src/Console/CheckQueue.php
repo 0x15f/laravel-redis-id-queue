@@ -65,6 +65,7 @@ final class CheckQueue extends Command
             'readable_frame_versions' => [1, 2, 3, 4],
             'packable_envelope' => $packable,
             'lazy_events' => $driver === 'horizon-id' && PHP_VERSION_ID >= 80400 && ($config['lazy_events'] ?? false),
+            'lazy_dispatch' => $queue->usesLazyDispatch(),
             'pack_encrypted' => $config['pack_encrypted'] ?? false,
             'compact_metadata' => $config['compact_metadata'] ?? false,
             'compress_encrypted' => $config['compress_encrypted'] ?? false,

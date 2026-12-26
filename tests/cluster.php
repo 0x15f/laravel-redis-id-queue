@@ -292,6 +292,7 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
             'compact_metadata' => $compact,
             'pack_encrypted' => true,
             'lazy_events' => true,
+            'lazy_dispatch' => in_array('--inline', $argv, true),
             'compress_encrypted' => $compress,
             'exclude_encrypted' => $exclude ? [ClusterEncryptedProbe::class] : [],
         ]]);

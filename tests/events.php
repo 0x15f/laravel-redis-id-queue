@@ -211,8 +211,11 @@ $app['events']->listen([JobQueueing::class, JobPending::class, JobPushed::class,
     static function ($event) use (&$dispatch) {
         $dispatch[] = [$event::class, $event->payload];
     });
-foreach (['eager' => false, 'lazy' => true] as $name => $lazy) {
-    config(["queue.connections.$name" => ['lazy_events' => $lazy, 'queue' => $name] + config('queue.connections.probe')]);
+foreach (['eager' => [false, false], 'lazy' => [true, false], 'producer' => [false, true],
+    'both' => [true, true]] as $name => [$lazy, $producer]) {
+    config(["queue.connections.$name" => [
+        'lazy_events' => $lazy, 'lazy_dispatch' => $producer, 'queue' => $name,
+    ] + config('queue.connections.probe')]);
     $queue = app('queue')->connection($name);
     foreach ([[], ['shop' => "café/東京😀\u{2028}"], ['first' => ['command' => ''], 'last' => ['command' => null]],
         ['command' => ''], ['type' => 'hook', 'tags' => ['old']]] as $hook) {
@@ -271,5 +274,5 @@ foreach (['eager' => false, 'lazy' => true] as $name => $lazy) {
     verify($dispatch === [] && $queue->size() === 0, 'Invalid metadata reached a listener or the queue');
 }
 Queue::createPayloadUsing(null);
-verify(EventProbe::$handled === 16, 'Dispatch probes did not run');
+verify(EventProbe::$handled === 28, 'Dispatch probes did not run');
 echo 'PASS '.getenv('REDIS_CLIENT')." Horizon event metadata, snapshots, release, migration and delivery\n";

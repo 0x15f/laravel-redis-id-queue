@@ -2,7 +2,7 @@
 
 Run the commands from the repository root in one Bash session. The [recorded results](BENCHMARK.md) can be rebuilt offline with Python 3.10+ and its standard library. A fresh run also needs PHP, Testbench and isolated Redis instances.
 
-The [combined enqueue benchmark](docs/InlinePush.md#reproduce) separates warmed producers from the first 1, 8 and 64 pushes on a new Horizon client. It checks script counts, independent queue and Horizon storage, job execution and metrics for both clients.
+The [Laravel dispatch benchmark](docs/LazyDispatch.md#reproduce) compares eager and deferred event payloads, including listeners that read the entire string. The [combined enqueue benchmark](docs/InlinePush.md#reproduce) separates warmed producers from the first 1, 8 and 64 pushes on a new Horizon client. It checks script counts, independent queue and Horizon storage, job execution and metrics for both clients.
 
 The [event encoding benchmarks](docs/DispatchJson.md#reproduce) measure dispatch with inline metrics disabled and isolate the cost of building Laravel and Horizon event strings. Reproduce [inline Horizon metrics](docs/InlineMetrics.md#reproduce) to check worker script counts, throughput, CPU, memory and traffic, including three larger Predis repeats. See [Horizon completion costs](docs/Completion.md#reproduce) for the earlier comparison of tagged, tagless and monitored jobs. The [attribute benchmark](docs/Attributes.md#reproduce) isolates PHP payload creation and worker heap growth. The [earlier dispatch comparison](docs/DispatchCost.md#reproduce) covers jobs without those attributes.
 

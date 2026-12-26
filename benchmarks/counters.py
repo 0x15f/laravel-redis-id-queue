@@ -88,7 +88,18 @@ INLINE_PUSH = {
 }
 INLINE_PUSH['previous-both'] = INLINE_PUSH['previous']
 INLINE_PUSH['current-both'] = INLINE_PUSH['current']
+LAZY_DISPATCH = {
+    'v0.3.0': SOURCES['v0.3.0'],
+    'previous': INLINE_PUSH['current'],
+    'current': '6358a36a5995474eae5264cb99cc478fe135627799e9c5f3c43337264ff64dc7',
+}
+LAZY_DISPATCH['previous-both'] = LAZY_DISPATCH['previous']
+LAZY_DISPATCH['current-both'] = LAZY_DISPATCH['current']
 TAGLESS_CASE = ('catalog', 4096, 85, False)
+LAZY_TAGLESS = [TAGLESS_CASE, ('catalog', 65536, 30, False), ('mixed', 262144, 10, False)]
+LAZY_REPEAT = [('phpredis', 65536, 150, False), ('predis', 65536, 150, False), ('predis', 256, 300, True)]
+LAZY_CASES = [('catalog', 256, 80, False), ('mixed', 65536, 25, False),
+              ('catalog', 65536, 20, True), *LAZY_TAGLESS]
 LARGE_TAGLESS_CASES = [('catalog', 65536, 60, False), ('mixed', 262144, 20, False)]
 PUSH_TAGLESS_CASE = ('catalog', 65536, 45, False)
 HISTORY_CASES = [
@@ -105,7 +116,9 @@ def plan(args):
     cases = HISTORY_CASES if args.sources is not SOURCES else [(*case, False) for case in CASES]
     if args.completion:
         cases = [*cases, TAGLESS_CASE]
-    if args.inline_push:
+    if args.lazy_dispatch:
+        cases = LAZY_CASES
+    elif args.inline_push:
         cases = [*cases, PUSH_TAGLESS_CASE]
     elif args.dispatch_json:
         cases = [*cases, ('catalog', 65536, 40, False), *LARGE_TAGLESS_CASES]
@@ -116,6 +129,12 @@ def plan(args):
         orders = list(permutations(DELIVERY))
     else:
         orders = [[versions[(pos + i) % 4] for pos in (0, 1, 3, 2)] for i in range(4)]
+    if args.lazy_dispatch_retest:
+        for client, size, count, encrypted in LAZY_REPEAT:
+            for repeat, order in enumerate(orders, 1):
+                for version in order:
+                    yield client, 'catalog', size, count, encrypted, repeat, version, False
+        return
     if args.attribute_retest or args.completion_retest:
         for repeat, order in enumerate(orders, 1):
             for version in order:
@@ -143,7 +162,7 @@ def prepare(source, target, version, sources):
             if php.count(hook) != 1:
                 raise ValueError('Expected one queue configuration')
             php = php.replace(hook, hook + " 'notify' => getenv('BENCH_QUIET') !== '1',")
-        if sources in (METADATA, DISPATCH, ATTRIBUTES, COMPLETION, METRICS, DISPATCH_JSON, INLINE_PUSH):
+        if sources in (METADATA, DISPATCH, ATTRIBUTES, COMPLETION, METRICS, DISPATCH_JSON, INLINE_PUSH, LAZY_DISPATCH):
             # Count the frame versions during the existing untimed replay.
             changes = {
                 "'compress_encrypted' => true,": """'compress_encrypted' => true,
@@ -156,7 +175,7 @@ def prepare(source, target, version, sources):
     $frame_bytes += strlen($bytes);""",
                 "'compressed_sample', 'enqueue'": "'compressed_sample', 'frames', 'frame_bytes', 'enqueue'",
             }
-            if sources in (DISPATCH, ATTRIBUTES, COMPLETION, METRICS, DISPATCH_JSON, INLINE_PUSH):
+            if sources in (DISPATCH, ATTRIBUTES, COMPLETION, METRICS, DISPATCH_JSON, INLINE_PUSH, LAZY_DISPATCH):
                 changes.update({
                     '$frames = [];': '$frames = $iq4_modes = [];',
                     '$frame_bytes += strlen($bytes);': """$frame_bytes += strlen($bytes);
@@ -166,7 +185,7 @@ def prepare(source, target, version, sources):
     }""",
                     "'frames', 'frame_bytes'": "'frames', 'frame_bytes', 'iq4_modes'",
                 })
-            if sources in (ATTRIBUTES, COMPLETION, METRICS, DISPATCH_JSON, INLINE_PUSH):
+            if sources in (ATTRIBUTES, COMPLETION, METRICS, DISPATCH_JSON, INLINE_PUSH, LAZY_DISPATCH):
                 job = r'class CompressionBenchJob implements \Illuminate\Contracts\Queue\ShouldQueue'
                 changes.update({
                     job: r"""#[\Illuminate\Queue\Attributes\Tries(4)]
@@ -197,7 +216,7 @@ def prepare(source, target, version, sources):
             }
             $index++;""",
                 })
-            if sources in (COMPLETION, METRICS, DISPATCH_JSON, INLINE_PUSH):
+            if sources in (COMPLETION, METRICS, DISPATCH_JSON, INLINE_PUSH, LAZY_DISPATCH):
                 # A job can carry a tag while Horizon monitors nothing. Distinguish
                 # these jobs from the tagless case, even when both indexes are empty.
                 changes.update({
@@ -228,7 +247,7 @@ if ($members !== $expectedMembers) {
 }""",
                     "'attributes', 'enqueue'": "'attributes', 'tagged', 'monitored_jobs', 'enqueue'",
                 })
-            if sources in (METRICS, DISPATCH_JSON, INLINE_PUSH):
+            if sources in (METRICS, DISPATCH_JSON, INLINE_PUSH, LAZY_DISPATCH):
                 # Both IQ4 and default writers use the same driver snapshot.
                 # Check actual script calls so a listener fallback cannot look like a win.
                 changes.update({
@@ -255,11 +274,37 @@ $members = app""",
     return [(int) ($calls['evalsha'] ?? 0), (int) ($calls['eval'] ?? 0)];
 };
 """
-                if sources in (DISPATCH_JSON, INLINE_PUSH):
+                if sources in (DISPATCH_JSON, INLINE_PUSH, LAZY_DISPATCH):
                     changes["'drain_eval', 'enqueue'"] = "'drain_eval', 'enqueue_evalsha', 'enqueue_eval', 'enqueue'"
                     phases = [('enqueue', 'push'), ('drain', 'drainJobs')]
                 else:
                     phases = [('drain', 'drainJobs')]
+                if sources is LAZY_DISPATCH:
+                    changes.update({
+                        "'pack_encrypted' => getenv('BENCH_PACKED') === '1',": """'pack_encrypted' => getenv('BENCH_PACKED') === '1',
+    'lazy_events' => getenv('BENCH_LAZY_EVENTS') === '1',
+    'lazy_dispatch' => getenv('BENCH_LAZY_DISPATCH') === '1',""",
+                        # Observe the five warm-up jobs only. Never read the payload
+                        # property or leave a benchmark listener in the timed phases.
+                        '$push(5);': r"""$lazy_events = $queue->getConfig()['lazy_events'] ?? false;
+$lazy_dispatch = $queue->getConfig()['lazy_dispatch'] ?? false;
+$events = app('events');
+$classes = [\Illuminate\Queue\Events\JobQueueing::class, \Illuminate\Queue\Events\JobQueued::class];
+$warm_events = [];
+foreach ($classes as $class) {
+    if (PHP_VERSION_ID < 80400 || $events->hasListeners($class)) {
+        throw new RuntimeException('Use PHP 8.4+ and an isolated Laravel queue dispatcher');
+    }
+    $events->listen($class, static function ($event) use (&$warm_events) {
+        $warm_events[] = [$event::class, (new ReflectionClass($event))->isUninitializedLazyObject($event)];
+    });
+}
+$push(5);
+foreach ($classes as $class) {
+    $events->forget($class);
+}""",
+                        "'enqueue_eval', 'enqueue'": "'enqueue_eval', 'lazy_events', 'lazy_dispatch', 'warm_events', 'enqueue'",
+                    })
                 if sources is INLINE_PUSH:
                     changes.update({
                         "config(['id-queue.inline_metrics'": """config(['id-queue.inline_push' => getenv('BENCH_INLINE_PUSH') === '1']);
@@ -348,6 +393,8 @@ def check_frames(row, dispatch_cost=False, attributes=False):
 
 def is_tagged(args, kind, size, count, monitored):
     case = kind, size, count, monitored
+    if args.lazy_dispatch:
+        return size == 256 if args.lazy_dispatch_retest else case not in LAZY_TAGLESS
     return not (args.completion_tagless_retest or case == TAGLESS_CASE
                 or (args.dispatch_json and case in LARGE_TAGLESS_CASES)
                 or (args.inline_push and case == PUSH_TAGLESS_CASE))
@@ -357,6 +404,14 @@ def check_completion(args, row):
     tagged = is_tagged(args, row['kind'], row['size'], row['n'], row['monitored'])
     monitored = row['monitored']
     retained = row['memory'][2][1]
+    if args.lazy_dispatch:
+        enabled = row['version'] in ('current', 'current-both')
+        deferred = enabled and row['size'] >= 16384
+        classes = [r'Illuminate\Queue\Events\JobQueueing', r'Illuminate\Queue\Events\JobQueued']
+        if (row['lazy_events'] is not (row['version'] != 'v0.3.0') or row['lazy_dispatch'] is not enabled
+                or [event[0] for event in row['warm_events']] != classes * 5
+                or any(len(event) != 2 or event[1] is not deferred for event in row['warm_events'])):
+            raise ValueError(f"Unexpected {row['version']} lazy dispatch events: {row['warm_events']}")
     if (row['tagged'] is not tagged or row['monitored_jobs'] != (row['n'] if monitored else 0)
             or ('bench:horizon:monitored_jobs' in retained) != monitored
             or ('bench:horizon:bench:catalog' in retained) != monitored):
@@ -434,6 +489,9 @@ def run(args):
                 env['BENCH_INLINE'] = str(int(not args.dispatch_json and version in ('current', 'current-both')))
             if args.inline_push:
                 env['BENCH_INLINE_PUSH'] = str(int(version in ('current', 'current-both')))
+            if args.lazy_dispatch:
+                env['BENCH_LAZY_EVENTS'] = str(int(version != 'v0.3.0'))
+                env['BENCH_LAZY_DISPATCH'] = str(int(version in ('current', 'current-both')))
             if args.metadata or args.dispatch_cost:
                 both = version in ('both', 'previous-both', 'current-both')
                 env.update(BENCH_COMPACT=str(int(both or version == 'compact')),
@@ -535,6 +593,9 @@ def summarize(args):
             if args.dispatch_json:
                 data.update(enqueue_evalsha=row['enqueue_evalsha']/n, enqueue_eval=row['enqueue_eval']/n,
                             enqueue_redis_us=enqueue['redis']['cpu_us']/n)
+            if args.lazy_dispatch:
+                data.update(lazy_events=int(row['lazy_events']), lazy_dispatch=int(row['lazy_dispatch']),
+                            deferred_events=sum(event[1] for event in row['warm_events']))
             if args.inline_push:
                 data.update(inline_push=int(row['inline_push']),
                             proof_B=sum(v for k, v in before[1].items() if k.startswith('bench:horizon:idq:inline:'))
@@ -587,8 +648,12 @@ if __name__ == '__main__':
     mode.add_argument('--metrics-small-retest', action='store_true', help='Repeat the tagged encrypted 256 B Predis case')
     mode.add_argument('--dispatch-json', action='store_true', help='Compare dispatch encoding with v0.3.0 and d1b16b9')
     mode.add_argument('--inline-push', action='store_true', help='Compare combined enqueue with v0.3.0 and 4eb23af')
+    mode.add_argument('--lazy-dispatch', action='store_true', help='Compare deferred Laravel events with v0.3.0 and 70f8323')
+    mode.add_argument('--lazy-dispatch-retest', action='store_true', help='Repeat tagless and small-job outliers in larger batches')
     args = parser.parse_args()
-    if args.inline_push:
+    if args.lazy_dispatch_retest:
+        args.lazy_dispatch = True
+    if args.inline_push or args.lazy_dispatch:
         args.dispatch_json = True
     if args.dispatch_json:
         args.metrics = True
@@ -610,7 +675,8 @@ if __name__ == '__main__':
     if args.tag_retest:
         args.history = True
         HISTORY_CASES = [('catalog', 4096, 375, True)]
-    args.sources = (INLINE_PUSH if args.inline_push else DISPATCH_JSON if args.dispatch_json else METRICS if args.metrics
+    args.sources = (LAZY_DISPATCH if args.lazy_dispatch else INLINE_PUSH if args.inline_push
+                    else DISPATCH_JSON if args.dispatch_json else METRICS if args.metrics
                     else COMPLETION if args.completion else ATTRIBUTES if args.attributes
                     else DISPATCH if args.dispatch_cost
                     else METADATA if args.metadata else NOTIFICATIONS if args.notifications else DELIVERY if args.delivery

@@ -12,6 +12,8 @@ return [
     'compact_metadata' => env('ID_QUEUE_COMPACT_METADATA', false),
     'exclude_encrypted' => [],
     'lazy_events' => env('ID_QUEUE_LAZY_EVENTS', false),
+    // Defer the Laravel JobQueueing and JobQueued payload on PHP 8.4+.
+    'lazy_dispatch' => env('ID_QUEUE_LAZY_DISPATCH', false),
     'reuse_pending' => env('ID_QUEUE_REUSE_PENDING', false),
     // Send one frame for eligible immediate Horizon and queue writes.
     'inline_push' => env('ID_QUEUE_INLINE_PUSH', false),
