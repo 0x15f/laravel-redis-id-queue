@@ -31,6 +31,7 @@ class DeferProbe implements ShouldQueue
 final class PackedDeferProbe extends DeferProbe implements \Illuminate\Contracts\Queue\ShouldBeEncrypted {}
 
 $packed = in_array('--packed', $argv, true);
+$metadata = in_array('--metadata', $argv, true);
 $prefix = 'defer_'.bin2hex(random_bytes(8));
 foreach (['APP_KEY' => 'base64:'.base64_encode(random_bytes(32)), 'REDIS_HOST' => '127.0.0.1', 'REDIS_CLIENT' => 'phpredis', 'REDIS_PREFIX' => "$prefix:q:",
     'HORIZON_PREFIX' => "$prefix:h:", 'CACHE_STORE' => 'array'] as $key => $value) {
@@ -53,6 +54,7 @@ verify(config('database.redis.client') === 'phpredis' && config('database.redis.
 foreach (['redis-id', 'horizon-id'] as $driver) {
     config(["queue.connections.$driver" => [
         'compress_encrypted' => $packed, 'pack_encrypted' => $packed,
+        'compact_metadata' => $metadata,
         'driver' => $driver, 'connection' => 'default', 'queue' => $driver, 'codec' => 'lz4',
     ]]);
     $queue = app('queue')->connection($driver);
@@ -67,7 +69,7 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         $queue->push(new $class(str_repeat('queue-data', 2048)));
         $id = $redis->lindex($key, 0);
         $bytes = $redis->hget("$key:bodies", $id);
-        verify(ord($bytes[2]) === ($packed ? 3 : 1), 'Unexpected queue frame');
+        verify(ord($bytes[2]) === ($metadata ? 4 : ($packed ? 3 : 1)), 'Unexpected queue frame');
         verify(Codec::compression($bytes) === 'lz4', 'Job must require LZ4');
         verify($redis->hget("$key:attempts", $id) === '0', 'Invalid starting attempt count');
 

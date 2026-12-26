@@ -75,7 +75,7 @@ config([
     'app.key' => 'base64:'.base64_encode(random_bytes(32)),
     'queue.connections.preflight' => [
         'driver' => 'redis-id', 'connection' => 'default', 'queue' => 'preflight',
-        'notify' => false,
+        'notify' => false, 'compact_metadata' => true,
         'codec' => 'zstd', 'pack_encrypted' => true, 'compress_encrypted' => false, 'lazy_events' => true,
     ],
 ]);
@@ -84,8 +84,18 @@ verify($kernel->call('id-queue:check', ['connection' => 'preflight']) === 0, 'Fa
 $checked = json_decode($kernel->output(), true, flags: JSON_THROW_ON_ERROR);
 verify($checked['notify'] === false && array_key_exists('block_for', $checked) && $checked['block_for'] === null,
     'Incorrect worker notification policy');
-verify($checked['readable_frame_versions'] === [1, 2, 3] && $checked['pack_encrypted']
+verify($checked['readable_frame_versions'] === [1, 2, 3, 4] && $checked['compact_metadata'] === true,
+    'Incorrect IQ4 capabilities');
+verify($checked['pack_encrypted']
     && ! $checked['lazy_events'] && $checked['packable_envelope'] && ! $checked['compress_encrypted'], 'Unexpected packing capabilities');
+
+config(['queue.connections.invalid-metadata' => ['driver' => 'redis-id', 'compact_metadata' => 'false']]);
+try {
+    app('queue')->connection('invalid-metadata');
+    throw new RuntimeException('Accepted string compact_metadata setting');
+} catch (InvalidArgumentException $e) {
+    verify(str_contains($e->getMessage(), 'compact_metadata'), 'Unexpected metadata rejection');
+}
 
 config(['database.connections.probe' => ['driver' => 'sqlite', 'database' => ':memory:']]);
 $db = app('db')->connection('probe');

@@ -50,6 +50,7 @@ def prepare(source, path, expected, immediate=False):
     php = php.replace("config(['id-queue.dashboard' => true]);",
                       "config(['id-queue.dashboard' => true, 'id-queue.dashboard_timestamps' => getenv('BENCH_TRIM') !== '1']);")
     php = php.replace("'compress_encrypted' => true,", "'compress_encrypted' => true, "
+                      "'compact_metadata' => getenv('BENCH_METADATA') === '1', "
                       "'notify' => getenv('BENCH_QUIET') !== '1', "
                       "'pack_encrypted' => getenv('BENCH_PACK') === '1', "
                       "'sparse_attempts' => getenv('BENCH_SPARSE') === '1',")
@@ -57,7 +58,9 @@ def prepare(source, path, expected, immediate=False):
     i = php.index("if (! $client->rawCommand('SCRIPT'")
     php = php[:i] + "require __DIR__.'/replication.php';\n$links = new ReplicationMeter($client);\n" + php[i:]
     i = php.index('$actual = Codec::compression($bytes);')
-    php = php[:i] + """if ((ord($bytes[2]) === 3) !== (getenv('BENCH_PACK') === '1')) {
+    php = php[:i] + """$positional = ord($bytes[2]) === 4;
+    if ($positional !== (getenv('BENCH_METADATA') === '1')
+        || (($positional ? ord($bytes[12]) & 3 : ord($bytes[2])) === 3) !== (getenv('BENCH_PACK') === '1')) {
         throw new RuntimeException('Unexpected packing decision');
     }
     """ + php[i:]
@@ -102,6 +105,7 @@ def run(args):
         for kind, size, encrypted, repeat, version in plan():
             script, digest = copies[version]
             env.update(BENCH_PACK=str(int(version == PACKED)), BENCH_ENCRYPTED=str(int(encrypted)),
+                       BENCH_METADATA=str(int(version in ('compact', 'both'))),
                        BENCH_QUIET=str(int(version in ('quiet', 'quiet-IQ3'))),
                        BENCH_TRIM=str(int(version in ('trimmed', 'trimmed-IQ3'))),
                        BENCH_SPARSE=str(int(version in ('sparse', 'sparse-IQ3'))))
@@ -180,7 +184,12 @@ if __name__ == '__main__':
     comparison.add_argument('--history', action='store_true', help='Compare raw timestamps with v0.3.0 and 9d94d09')
     comparison.add_argument('--delivery', action='store_true', help='Compare default settings with v0.3.0 and 1be184a')
     comparison.add_argument('--notifications', action='store_true', help='Compare wake-up lists with v0.3.0 and 372a675')
+    comparison.add_argument('--metadata', action='store_true', help='Compare IQ4 with v0.3.0 and ef62427')
     args = parser.parse_args()
+    if args.metadata:
+        from counters import METADATA
+        REFERENCES = {v: METADATA[v] for v in ('v0.3.0', 'ef62427', 'compact')}
+        PACKED = 'both'
     if args.notifications:
         from counters import NOTIFICATIONS
         REFERENCES = {v: NOTIFICATIONS[v] for v in ('v0.3.0', '372a675', 'default', 'quiet')}

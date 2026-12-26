@@ -25,6 +25,8 @@ Small jobs containing only a model ID can use **more Redis memory** because of t
 
 Encrypted compression adds CPU work on dispatch, reservation and dashboard reads. See the [encrypted-job measurements](docs/EncryptedBenchmarks.md) and [cost of recovery options](docs/Overhead.md) before sizing workers and Redis.
 
+**Small jobs** can use [IQ4 metadata](docs/Metadata.md) to omit repeated Laravel and Horizon field names. The layout must match exactly. Payload hooks and log context can cause a fallback. **Upgrade every reader before enabling writes.**
+
 **Already encrypting jobs?** The optional [IQ3 format](docs/Encryption.md#pack-encrypted-commands) removes Base64 overhead from the command in Redis and compact Horizon history. With Zstd level 3 enabled in both runs, packing alone [reduced median traffic by 39.4%](docs/PackedBenchmarks.md). It also helps [without compressing plaintext](docs/PackOnly.md). PHP CPU increased slightly at the median. **Keep packing off until every reader supports IQ3.** Older workers can quarantine these jobs.
 
 **Large jobs on PHP 8.4+** can [defer Horizon event JSON](docs/Worker.md) when listeners only read metadata. Leave this off if listeners routinely inspect the full JSON or cast payload objects to arrays. The Redis data format stays the same.
@@ -96,6 +98,7 @@ Publish the optional config file with `php artisan vendor:publish --tag=id-queue
 | `ID_QUEUE_THRESHOLD` | `1024` | Minimum bytes to try compression. The encoded result must save at least 5% |
 | `ID_QUEUE_COMPRESS_ENCRYPTED` | `false` | Compress existing encrypted commands inside Laravel encryption |
 | `ID_QUEUE_LAZY_EVENTS` | `false` | [Defer raw Horizon event JSON](docs/Worker.md) for commands of 16 KiB or more on PHP 8.4+ |
+| `ID_QUEUE_COMPACT_METADATA` | `false` | Omit repeated field names in recognized queue and Horizon payloads. Requires [IQ4 readers](docs/Metadata.md#rollout) |
 | `ID_QUEUE_PACK_ENCRYPTED` | `false` | Store eligible encrypted commands as binary in IQ3. Requires [compatible readers](docs/Encryption.md#pack-encrypted-commands) everywhere |
 | `ID_QUEUE_DASHBOARD` | `auto` | Follow the rollout or explicitly select `read`, `true` or `false` |
 | `ID_QUEUE_DASHBOARD_TIMESTAMPS` | `true` | Keep raw `created_at` and `updated_at` fields on compact history. [Check readers before disabling them](docs/History.md) |

@@ -8,6 +8,8 @@ return [
     'threshold' => env('ID_QUEUE_THRESHOLD', 1024),
     'compress_encrypted' => env('ID_QUEUE_COMPRESS_ENCRYPTED', false),
     'pack_encrypted' => env('ID_QUEUE_PACK_ENCRYPTED', false),
+    // Upgrade all queue and Horizon readers before writing IQ4 frames.
+    'compact_metadata' => env('ID_QUEUE_COMPACT_METADATA', false),
     'exclude_encrypted' => [],
     'lazy_events' => env('ID_QUEUE_LAZY_EVENTS', false),
     'reuse_pending' => env('ID_QUEUE_REUSE_PENDING', false),

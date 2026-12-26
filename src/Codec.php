@@ -17,6 +17,7 @@ final class Codec
     private const MAGIC = "IQ\x01";
     private const ENCRYPTED = "IQ\x02";
     private const PACKED = "IQ\x03";
+    private const POSITIONAL = "IQ\x04";
     private const HEADER = 12;
     private const CODECS = ['none', 'zstd', 'lz4'];
     private const LIMIT = 32 * 1024 * 1024;
@@ -30,6 +31,7 @@ final class Codec
         private readonly bool $compressEncrypted = false,
         private readonly array $excludeEncrypted = [],
         private readonly bool $packEncrypted = false,
+        private readonly bool $compactMetadata = false,
     ) {
         if (! in_array($codec, self::CODECS, true) || $threshold < 0) {
             throw new InvalidArgumentException('Invalid queue codec or threshold.');
@@ -48,12 +50,16 @@ final class Codec
             throw new InvalidArgumentException('pack_encrypted must be a boolean.');
         }
 
+        $metadata = $config['compact_metadata'] ?? false;
+        if (! is_bool($metadata)) {
+            throw new InvalidArgumentException('compact_metadata must be a boolean.');
+        }
         $exclude = $config['exclude_encrypted'] ?? [];
         if (! is_array($exclude) || ! array_is_list($exclude) || count(array_filter($exclude, 'is_string')) !== count($exclude)) {
             throw new InvalidArgumentException('exclude_encrypted must be a list of job classes.');
         }
 
-        return new self($config['codec'] ?? 'zstd', $config['threshold'] ?? 1024, $encrypted, $exclude, $pack);
+        return new self($config['codec'] ?? 'zstd', $config['threshold'] ?? 1024, $encrypted, $exclude, $pack, $metadata);
     }
 
     /**
@@ -89,6 +95,7 @@ final class Codec
     public function encode(#[\SensitiveParameter] array $payload): string
     {
         self::validate($payload);
+        $layout = $this->compactMetadata && ! self::hasReferences($payload) ? Metadata::layout($payload) : null;
         $encrypted = ($payload['job'] ?? null) === 'Illuminate\Queue\CallQueuedHandler@call'
             && ! str_starts_with($payload['data']['command'] ?? '', 'O:');
 
@@ -101,32 +108,34 @@ final class Codec
             $size = self::expandedSize($payload);
             self::checkSize($size);
             if ($compress) {
-                $frame = $this->encodeEncrypted($payload, $size);
+                $frame = $this->encodeEncrypted($payload, $size, $layout);
                 if ($frame !== null) {
                     return $frame;
                 }
             }
 
             if ($this->packEncrypted) {
-                $frame = $this->packedFrame($payload, $size, "\x00", $size);
+                $frame = $this->packedFrame($payload, $size, "\x00", $size, $layout);
                 if ($frame !== null) {
                     return $frame;
                 }
             }
         }
 
-        $raw = serialize($payload);
-        $size = strlen($raw);
+        $raw = $layout === null ? serialize($payload) : Metadata::encode($payload);
+        $size = strlen($raw) + ($layout === null ? 0 : Metadata::overhead($layout));
         self::checkSize($size);
 
         if ($size >= $this->threshold && ! $encrypted && $this->codec !== 'none') {
-            $frame = $this->compressedFrame($raw);
+            $frame = $this->compressedFrame($raw, $layout);
             if ($frame !== null) {
                 return $frame;
             }
         }
 
-        return self::MAGIC."\x00".pack('NN', $size, crc32($raw)).$raw;
+        return $layout === null
+            ? self::MAGIC."\x00".pack('NN', $size, crc32($raw)).$raw
+            : self::positional($layout | 1, "\x00", $size, $raw);
     }
 
     private static function expandedSize(#[\SensitiveParameter] array $payload): int
@@ -154,7 +163,7 @@ final class Codec
         }
     }
 
-    private function compressedFrame(#[\SensitiveParameter] string $raw): ?string
+    private function compressedFrame(#[\SensitiveParameter] string $raw, ?int $layout = null): ?string
     {
         $size = strlen($raw);
         $packed = $this->codec === 'zstd'
@@ -167,8 +176,22 @@ final class Codec
             return null;
         }
 
-        return self::MAGIC.chr(array_search($this->codec, self::CODECS, true))
-            .pack('NN', $size, crc32($raw)).$packed;
+        $codec = chr(array_search($this->codec, self::CODECS, true));
+
+        return $layout === null
+            ? self::MAGIC.$codec.pack('NN', $size, crc32($raw)).$packed
+            : self::positional($layout | 1, $codec, $size + Metadata::overhead($layout), $raw, $packed);
+    }
+
+    // Preserve the expanded length at offset four for Redis migration budgets.
+    // Cover the layout, command mode and uncompressed values with the CRC.
+    private static function positional(int $flags, string $codec, int $size,
+        #[\SensitiveParameter] string $raw, #[\SensitiveParameter] ?string $packed = null): string
+    {
+        $prefix = self::POSITIONAL.$codec.pack('N', $size);
+        $mode = chr($flags);
+
+        return $prefix.self::checksum($prefix.$mode, $raw).$mode.($packed ?? $raw);
     }
 
     /**
@@ -176,7 +199,7 @@ final class Codec
      * command before we handle any bytes. The false arguments bypass PHP
      * serialization at both boundaries, preserving Laravel's exact input.
      */
-    private function encodeEncrypted(#[\SensitiveParameter] array $payload, int $size): ?string
+    private function encodeEncrypted(#[\SensitiveParameter] array $payload, int $size, ?int $layout): ?string
     {
         $cipher = app(Encrypter::class);
         $inner = ['bytes' => $cipher->decrypt($payload['data']['command'], false)];
@@ -202,22 +225,26 @@ final class Codec
                 return null;
             }
 
-            $frame = $this->packedFrame($payload, $size, $codec, $storedSize);
+            $frame = $this->packedFrame($payload, $size, $codec, $storedSize, $layout);
             if ($frame !== null) {
                 return $frame;
             }
         }
 
-        $body = serialize($payload);
-        if ((self::HEADER + strlen($body)) * 100 > $size * 95) {
+        $body = $layout === null ? serialize($payload) : Metadata::encode($payload);
+        $fullSize = strlen($body) + ($layout === null ? 0 : Metadata::overhead($layout));
+        if ((self::HEADER + $fullSize) * 100 > $size * 95) {
             return null;
         }
 
         // Use expanded size for delayed-job migration memory accounting.
-        return self::ENCRYPTED.$codec.pack('NN', $size, crc32($body)).$body;
+        return $layout === null
+            ? self::ENCRYPTED.$codec.pack('NN', $size, crc32($body)).$body
+            : self::positional($layout | 2, $codec, $size, $body);
     }
 
-    private function packedFrame(#[\SensitiveParameter] array $payload, int $size, string $codec, int $storedSize): ?string
+    private function packedFrame(#[\SensitiveParameter] array $payload, int $size, string $codec,
+        int $storedSize, ?int $layout): ?string
     {
         if (\ReflectionReference::fromArrayElement($payload, 'data')
             || \ReflectionReference::fromArrayElement($payload['data'], 'command')) {
@@ -229,9 +256,13 @@ final class Codec
         }
 
         $payload['data']['command'] = $command;
-        $body = serialize($payload);
-        if ((self::HEADER + strlen($body)) * 100 > $storedSize * 95) {
+        $body = $layout === null ? serialize($payload) : Metadata::encode($payload);
+        $fullSize = strlen($body) + ($layout === null ? 0 : Metadata::overhead($layout));
+        if ((self::HEADER + $fullSize) * 100 > $storedSize * 95) {
             return null;
+        }
+        if ($layout !== null) {
+            return self::positional($layout | 3, $codec, $size, $body);
         }
 
         // Include the codec in the checksum. A flipped bit must never turn
@@ -278,7 +309,7 @@ final class Codec
     {
         if (strlen($body) <= self::HEADER ||
             (! str_starts_with($body, self::MAGIC) && ! str_starts_with($body, self::ENCRYPTED)
-                && ! str_starts_with($body, self::PACKED))) {
+                && ! str_starts_with($body, self::PACKED) && ! str_starts_with($body, self::POSITIONAL))) {
             throw new UnexpectedValueException('Invalid queue frame or version.');
         }
 
@@ -350,21 +381,38 @@ final class Codec
             throw new LengthException('Invalid queue frame length.');
         }
 
-        $body = substr($bytes, self::HEADER);
-        $packed = str_starts_with($bytes, self::PACKED);
-        $sealed = $packed || str_starts_with($bytes, self::ENCRYPTED);
+        $layout = null;
+        $offset = self::HEADER;
+        $overhead = 0;
+        $version = ord($bytes[2]);
+        if ($version === 4) {
+            $flags = ord($bytes[$offset++]);
+            $version = $flags & 3;
+            $layout = $flags & ~3;
+            $overhead = Metadata::overhead($layout);
+            if ($version === 0 || ($version === 2 && $codec === 'none')
+                || $size <= $overhead || strlen($bytes) <= $offset || strlen($bytes) - $offset > $size - $overhead) {
+                throw new UnexpectedValueException('Invalid IQ4 frame.');
+            }
+        }
+        $body = substr($bytes, $offset);
+        $packed = $version === 3;
+        $sealed = $packed || $version === 2;
         $raw = $sealed ? $body : match ($codec) {
-            'zstd' => $this->zstdDecompress($body, $size),
-            'lz4' => $this->lz4Decompress($body, $size),
+            'zstd' => $this->zstdDecompress($body, $size - $overhead),
+            'lz4' => $this->lz4Decompress($body, $size - $overhead),
             'none' => $body,
         };
         // Drop the compressed slice before unserialize allocates the command.
         unset($body);
 
-        $valid = $packed
-            ? self::checksum(substr($bytes, 0, 8), $raw) === substr($bytes, 8, 4)
-            : crc32($raw) === $crc;
-        if (! $valid || (! $sealed && strlen($raw) !== $size)) {
+        if ($packed || $layout !== null) {
+            $prefix = substr($bytes, 0, 8).($layout === null ? '' : $bytes[self::HEADER]);
+            $valid = self::checksum($prefix, $raw) === substr($bytes, 8, 4);
+        } else {
+            $valid = crc32($raw) === $crc;
+        }
+        if (! $valid || (! $sealed && strlen($raw) + $overhead !== $size)) {
             throw new UnexpectedValueException('Queue frame failed integrity check.');
         }
 
@@ -377,6 +425,9 @@ final class Codec
         }
 
         self::validate($payload);
+        if ($layout !== null) {
+            $payload = Metadata::restore($payload, $layout);
+        }
 
         if ($sealed) {
             if ($packed) {
@@ -384,7 +435,7 @@ final class Codec
                     throw new UnexpectedValueException('Invalid packed queue handler.');
                 }
                 $payload['data']['command'] = PackedCommand::unpack(
-                    $payload['data']['command'] ?? null, strlen($bytes) - self::HEADER, $size, $codec === 'none'
+                    $payload['data']['command'] ?? null, strlen($bytes) - $offset + $overhead, $size, $codec === 'none'
                 );
                 if ($codec === 'none') {
                     return $payload;

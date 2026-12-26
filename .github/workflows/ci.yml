@@ -66,6 +66,17 @@ jobs:
         env:
           BENCH_DISPOSABLE_REDIS_PORT: '16384'
         run: bash scripts/test.sh .horizon
+      - name: Exercise IQ4 with the pinned Laravel queue layout
+        if: matrix.framework == 'locked'
+        env:
+          REDIS_PORT: '16382'
+        run: |
+          for client in phpredis predis; do
+            REDIS_CLIENT="$client" php tests/transparent.php .horizon --metadata
+            REDIS_CLIENT="$client" php tests/transparent.php .horizon --metadata --packed
+          done
+          php -d disable_functions=lz4_uncompress_raw tests/defer.php .horizon --metadata
+          php -d disable_functions=lz4_uncompress_raw tests/defer.php .horizon --metadata --packed
       - name: Check native Redis Cluster and JSON migration
         if: matrix.framework != '12'
         env:

@@ -39,6 +39,12 @@ NOTIFICATIONS = {
     'default': '66bae169e3a0338e691db135e2c8ecc54856b2119da591cc050b067f8e28a2f1',
 }
 NOTIFICATIONS['quiet'] = NOTIFICATIONS['default']
+METADATA = {
+    'v0.3.0': SOURCES['v0.3.0'],
+    'ef62427': NOTIFICATIONS['default'],
+    'compact': '75dc23cb8c1e56136b6d2c6e1fb6435d90113c24158b45298f64397374caf7ed',
+}
+METADATA['packed'] = METADATA['both'] = METADATA['compact']
 HISTORY_CASES = [
     ('catalog', 256, 150, False),
     ('catalog', 4096, 100, False),
@@ -51,8 +57,8 @@ KEY = 'bench:queue:idq:{default}'
 def plan(args):
     versions = (*HISTORY, 'trimmed') if args.history else VERSIONS
     cases = HISTORY_CASES if args.sources is not SOURCES else [(*case, False) for case in CASES]
-    if args.notifications:
-        versions = tuple(NOTIFICATIONS)
+    if args.notifications or args.metadata:
+        versions = tuple(args.sources)
         orders = [[versions[(pos + i) % 5] for pos in (0, 1, 4, 2, 3)] for i in range(5)]
     elif args.delivery:
         orders = list(permutations(DELIVERY))
@@ -79,6 +85,24 @@ def prepare(source, target, version, sources):
             if php.count(hook) != 1:
                 raise ValueError('Expected one queue configuration')
             php = php.replace(hook, hook + " 'notify' => getenv('BENCH_QUIET') !== '1',")
+        if sources is METADATA:
+            # All three candidate configurations run the same source tree.
+            # Count the frame versions during the existing untimed replay.
+            changes = {
+                "'compress_encrypted' => true,": """'compress_encrypted' => true,
+    'compact_metadata' => getenv('BENCH_COMPACT') === '1',
+    'pack_encrypted' => getenv('BENCH_PACKED') === '1',""",
+                '$compressed = 0;': '$compressed = $frame_bytes = 0; $frames = [];',
+                '$actual = Codec::compression($bytes);': """$actual = Codec::compression($bytes);
+    $frame = ord($bytes[2]);
+    $frames[$frame] = ($frames[$frame] ?? 0) + 1;
+    $frame_bytes += strlen($bytes);""",
+                "'compressed_sample', 'enqueue'": "'compressed_sample', 'frames', 'frame_bytes', 'enqueue'",
+            }
+            for marker, replacement in changes.items():
+                if php.count(marker) != 1:
+                    raise ValueError('Expected one metadata benchmark hook for ' + marker)
+                php = php.replace(marker, replacement)
         php = php.replace("config(['id-queue.dashboard' => true]);",
                           "config(['id-queue.dashboard' => true, 'id-queue.dashboard_timestamps' => getenv('BENCH_TRIM') !== '1']);")
         for stage in ('queued', 'retained'):
@@ -100,6 +124,19 @@ foreach (['created_at', 'updated_at'] as $field) {
     return script, digest
 
 
+def check_frames(row):
+    if row['version'] in ('compact', 'both'):
+        version = 4
+    elif row['encrypted'] and row['version'] == 'packed':
+        version = 3
+    elif row['encrypted'] and row['size'] != 256:
+        version = 2
+    else:
+        version = 1
+    if row['frames'] != {str(version): row['n']} or row['frame_bytes'] <= 12 * row['n']:
+        raise ValueError(f"Unexpected {row['version']} frames, expected IQ{version}, got {row['frames']}")
+
+
 def run(args):
     env = {k: v for k, v in os.environ.items() if not k.startswith(('REDIS_', 'BENCH_', 'ID_QUEUE_'))}
     env.update(REDIS_PORT='16386', BENCH_DISPOSABLE_REDIS_PORT='16386', BENCH_REDIS_ID=args.run_id, BENCH_TAGS='0')
@@ -108,11 +145,15 @@ def run(args):
         if args.notifications:
             trees = zip(tuple(args.sources)[:-1], (args.baseline, args.before_delivery, args.previous,
                                                    performance.HERE.parent), strict=True)
+        elif args.metadata:
+            trees = zip(tuple(METADATA)[:3], (args.baseline, args.previous, performance.HERE.parent), strict=True)
         else:
             trees = zip(args.sources, (args.baseline, args.previous, performance.HERE.parent), strict=True)
         copies = {v: prepare(src, Path(tmp) / v, v, args.sources) for v, src in trees}
         if args.notifications:
             copies['quiet'] = copies['default']
+        elif args.metadata:
+            copies['packed'] = copies['both'] = copies['compact']
         elif args.history:
             copies['trimmed'] = copies['default']
         elif not args.delivery:
@@ -122,6 +163,9 @@ def run(args):
             env.update(REDIS_CLIENT=client, BENCH_ENCRYPTED=str(int(encrypted)),
                        BENCH_SPARSE=str(int(version == 'sparse')), BENCH_TRIM=str(int(version == 'trimmed')),
                        BENCH_TAGS=str(int(monitored)), BENCH_QUIET=str(int(version == 'quiet')))
+            if args.metadata:
+                env.update(BENCH_COMPACT=str(int(version in ('compact', 'both'))),
+                           BENCH_PACKED=str(int(version in ('packed', 'both'))))
             cmd = ['php', '-d', 'memory_limit=512M', '-d', 'opcache.enable_cli=0',
                    '-d', f'auto_prepend_file={root}/vendor/autoload.php', script, root,
                    '16386', 'zstd', kind, str(size), str(count), str(repeat)]
@@ -131,6 +175,8 @@ def run(args):
             row = json.loads(result.stdout)
             row.update(version=version, source_sha256=digest,
                        memory=[json.loads(line) for line in result.stderr.splitlines()])
+            if args.metadata:
+                check_frames(row)
             print(json.dumps(row, separators=(',', ':')), file=out, flush=True)
             print(client, kind, size, count, encrypted, repeat, version, flush=True)
 
@@ -144,6 +190,9 @@ def compare_history(medians, args):
     if args.notifications:
         comparisons = [(ref, target) for ref in ('v0.3.0', '1be184a', '372a675')
                        for target in ('default', 'quiet')] + [('default', 'quiet')]
+    elif args.metadata:
+        comparisons = [(ref, target) for ref in ('v0.3.0', 'ef62427') for target in ('compact', 'both')]
+        comparisons += [('packed', 'both'), ('compact', 'both')]
     for reference, target in comparisons:
         changes = defaultdict(list)
         for key, metrics in medians.items():
@@ -183,7 +232,10 @@ def summarize(args):
                 if (tokens == 0) != (version == 'quiet'):
                     raise ValueError('Unexpected notification list')
                 data.update(notify_B=tokens/n)
-            if args.delivery or args.notifications:
+            if args.metadata:
+                check_frames(row)
+                data.update(frame_B=row['frame_bytes']/n)
+            if args.delivery or args.notifications or args.metadata:
                 data.update({k: metrics[k] for k in ('enqueue_B', 'drain_B', 'read_B', 'read_php_us', 'read_extra_B')})
             data.update(queued_B=queued[2]/n, attempts_B=attempts/n, retained_B=retained[2]/n,
                         queue_only_B=sum(v for k, v in queued[1].items() if k.startswith(KEY))/n,
@@ -194,7 +246,7 @@ def summarize(args):
         writer = csv.writer(out, lineterminator='\n')
         writer.writerow([*fields[:5], 'version', *data])
         for key, samples in groups.items():
-            if len(samples) != (6 if args.delivery else 5 if args.notifications else 4):
+            if len(samples) != (6 if args.delivery else 5 if args.notifications or args.metadata else 4):
                 raise ValueError('Unexpected number of samples for case')
             medians[key] = {k: round(median(s[k] for s in samples), 4) for k in data}
             writer.writerow([*key, *medians[key].values()])
@@ -217,11 +269,13 @@ if __name__ == '__main__':
     mode.add_argument('--tag-retest', action='store_true', help='Repeat monitored cases with three times as many jobs')
     mode.add_argument('--delivery', action='store_true', help='Measure default settings against 1be184a in all six orders')
     mode.add_argument('--notifications', action='store_true', help='Compare nonblocking and default workers')
+    mode.add_argument('--metadata', action='store_true', help='Compare compact metadata with and without encrypted packing')
     args = parser.parse_args()
     if args.tag_retest:
         args.history = True
         HISTORY_CASES = [('catalog', 4096, 375, True)]
-    args.sources = NOTIFICATIONS if args.notifications else DELIVERY if args.delivery else HISTORY if args.history else SOURCES
+    args.sources = (METADATA if args.metadata else NOTIFICATIONS if args.notifications else DELIVERY if args.delivery
+                    else HISTORY if args.history else SOURCES)
     if args.horizon:
         if args.notifications and not args.before_delivery:
             parser.error('Provide 1be184a with --before-delivery')

@@ -262,8 +262,10 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         'driver' => $driver, 'connection' => 'jobs', 'queue' => $name, 'codec' => 'zstd',
         'mirror_bodies' => true, 'dashboard_receipts' => $horizon,
     ];
-    foreach ([[false, false], [true, false], [true, true]] as [$compress, $exclude]) {
+    foreach ([[false, false, false], [true, false, false], [true, true, false],
+        [false, false, true], [true, false, true], [true, true, true]] as [$compress, $exclude, $compact]) {
         config(["queue.connections.$name" => $options + [
+            'compact_metadata' => $compact,
             'pack_encrypted' => true,
             'lazy_events' => true,
             'compress_encrypted' => $compress,
@@ -274,7 +276,11 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         $base = $writer->getQueue($name);
         $member = $redis->lindex($base, 0);
         $frame = $redis->hget($base.':bodies', $member);
-        check(str_starts_with($frame, $exclude ? "IQ\x01" : "IQ\x03"), 'Unexpected encrypted frame version');
+        $mode = $exclude ? 1 : 3;
+        check(str_starts_with($frame, 'IQ'.chr($compact ? 4 : $mode)), 'Unexpected encrypted frame version');
+        if ($compact) {
+            check(ord($frame[12]) === ($horizon ? 4 : 0) + $mode, 'Unexpected IQ4 layout or command mode');
+        }
         check(Codec::compression($frame) === ($compress && ! $exclude ? 'zstd' : 'none'), 'Wrong encrypted codec');
         check(! str_contains($frame, 'cluster-product-'), 'Plaintext exposed in Redis');
         check($redis->hget($base.':mirror', $member) === $frame, 'Encrypted mirror differs');

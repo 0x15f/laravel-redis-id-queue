@@ -28,6 +28,10 @@ An internal ID belongs to one dispatch. Treat it as an opaque string. A queue ca
 
 Use the list and sorted set counts above for depth. The attempts hash can be absent while a queue has work. Preserve the hash during maintenance. Losing it on jobs that have already run can reset retry accounting.
 
+## Changing the stored format
+
+For [IQ4 metadata](docs/Metadata.md#rollout), first verify that every reader reports version 4 in `readable_frame_versions`. Older workers can quarantine IQ4 jobs. Turning the writer off leaves queued jobs, mirrors, receipts, quarantined bodies and Horizon history in their original formats. Keep compatible readers and decoders deployed until those entries are gone.
+
 ## When a worker stops
 
 The next worker that polls after `retry_after` can move an expired reservation back to the ready list. Each new reservation has a different token. Redis checks that token on release and acknowledgement. A worker that lost its reservation can still finish an external operation. Use an application-level idempotency key for operations such as charging an invoice.
