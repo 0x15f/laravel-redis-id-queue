@@ -17,7 +17,9 @@ function verify(bool $pass, string $message): void
     }
 }
 
-verify(count($argv) === 5 && getenv('REDIS_PORT') === '16382', 'Pass Horizon, driver root, random prefix and phase');
+$metadata = ($argv[5] ?? null) === '--metadata';
+verify(count($argv) === ($metadata ? 6 : 5) && getenv('REDIS_PORT') === '16382',
+    'Pass Horizon, driver root, random prefix, phase and optional --metadata');
 [, $horizon, $package, $prefix, $phase] = $argv;
 $src = realpath($package.'/src');
 verify($src && preg_match('/^[a-f0-9]{32}$/D', $prefix) && chdir($horizon), 'Invalid fixture');
@@ -60,6 +62,7 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         'driver' => $driver, 'queue' => $driver, 'codec' => 'zstd', 'compress_encrypted' => true,
         'sparse_attempts' => $phase === 'sparse', 'connection' => 'default',
         'notify' => $phase === 'dense' || $phase === 'drain',
+        'compact_metadata' => $metadata, 'pack_encrypted' => $metadata,
     ]]);
     $queue = app('queue')->connection($driver);
     $base = $queue->getQueue(null);
@@ -69,6 +72,14 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         verify($queue->size() === 0, 'Use a fresh prefix');
         $queue->push(new CounterProbe($body));
         $queue->later(0, new CounterProbe($body));
+        if ($metadata) {
+            $bodies = $redis->hvals("$base:bodies");
+            verify(count($bodies) === 2, 'Missing queue bodies');
+            foreach ($bodies as $frame) {
+                verify(substr($frame, 0, 4) === "IQ\x04\x01" && ord($frame[12]) === ($driver === 'horizon-id' ? 7 : 3),
+                    'Expected packed IQ4 Zstd body');
+            }
+        }
         verify((int) $redis->hlen("$base:attempts") === ($phase === 'dense' ? 2 : 0), 'Initial counters');
         verify((int) $redis->llen("$base:notify") === (int) ($phase === 'dense'), 'Initial wake-ups');
     } elseif ($phase === 'release') {

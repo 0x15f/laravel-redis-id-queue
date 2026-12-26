@@ -95,7 +95,10 @@ final class Codec
     public function encode(#[\SensitiveParameter] array $payload): string
     {
         self::validate($payload);
-        $layout = $this->compactMetadata && ! self::hasReferences($payload) ? Metadata::layout($payload) : null;
+        $layout = $this->compactMetadata ? Metadata::layout($payload) : null;
+        if ($layout !== null && self::hasReferences($payload)) {
+            $layout = null;
+        }
         $encrypted = ($payload['job'] ?? null) === 'Illuminate\Queue\CallQueuedHandler@call'
             && ! str_starts_with($payload['data']['command'] ?? '', 'O:');
 

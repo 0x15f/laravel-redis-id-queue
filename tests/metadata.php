@@ -45,6 +45,14 @@ $writer = Codec::forConnection(['codec' => 'none', 'compact_metadata' => true]);
 foreach ([$payload, $payload + $extra] as $index => $original) {
     $frame = $writer->encode($original);
     check($reader->decode($frame) === $original, 'Metadata round trip');
+    // Original IQ4 writer, before switching to a single list allocation.
+    $legacy = $original;
+    $legacy['data'] = array_values($original['data']);
+    $body = serialize(array_values($legacy));
+    $prefix = "IQ\x04\x00".pack('N', strlen(serialize($original)));
+    $mode = chr(1 + 4 * $index);
+    check($frame === $prefix.hash('crc32b', $prefix.$mode.$body, true).$mode.$body,
+        'IQ4 bytes changed after converting the payload to a list');
     check(substr($frame, 0, 4) === "IQ\x04\x00" && ord($frame[12]) === 1 + 4 * $index, 'Wrong IQ4 layout');
     check(strlen($frame) < strlen($reader->encode($original)) && ! str_contains($frame, 'maxExceptions'), 'Keys retained');
     check($writer->decode($reader->encode($original)) === $original, 'Legacy IQ1 not readable');

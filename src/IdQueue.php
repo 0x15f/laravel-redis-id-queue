@@ -90,6 +90,51 @@ final class IdQueue extends RedisQueue
         );
     }
 
+    /**
+     * Laravel looks up several queue attributes per dispatch. Only skip a
+     * lookup when the class hierarchy has no attributes or magic accessors
+     * and this particular instance doesn't have the requested property.
+     * Never retain a job, its property values or its attribute instances.
+     */
+    protected function getAttributeValue($target, string $attributeClass, ?string $property = null, $default = null)
+    {
+        static $plain = [];
+        if (is_object($target)) {
+            $class = $target::class;
+            if (! isset($plain[$class])) {
+                if (count($plain) >= 128) {
+                    $plain = [];
+                }
+                $plain[$class] = self::plainJobClass($class);
+            }
+            if ($plain[$class] && ! property_exists($target, $property ?? '')) {
+                return $default;
+            }
+        }
+
+        return parent::getAttributeValue($target, $attributeClass, $property, $default);
+    }
+
+    private static function plainJobClass(string $class): bool
+    {
+        $type = new \ReflectionClass($class);
+        if ($type->hasMethod('__isset') || $type->hasMethod('__get')) {
+            return false;
+        }
+        do {
+            if ($type->getAttributes()) {
+                return false;
+            }
+            foreach ($type->getTraits() as $trait) {
+                if ($trait->getAttributes()) {
+                    return false;
+                }
+            }
+        } while ($type = $type->getParentClass());
+
+        return true;
+    }
+
     protected function createPayloadArray($job, $queue, $data = '')
     {
         // RedisQueue generates a second random ID. We already use the UUID
@@ -260,7 +305,7 @@ final class IdQueue extends RedisQueue
     public function bulk($jobs, $data = '', $queue = null)
     {
         foreach ($jobs as $job) {
-            $delay = is_object($job) && method_exists($this, 'getAttributeValue')
+            $delay = is_object($job) && method_exists(RedisQueue::class, 'getAttributeValue')
                 ? $this->getAttributeValue($job, Delay::class, 'delay')
                 : ($job->delay ?? null);
             $delay === null

@@ -21,6 +21,8 @@ final class Metadata
     ];
     private const HORIZON = [...self::JOB, 'type', 'tags', 'silenced', 'pushedAt'];
     private const DATA = ['commandName', 'command', 'batchId'];
+    // Both layouts put data at the same position in the ordered value list.
+    private const DATA_INDEX = 11;
 
     // Low two bits identify the original command representation (1, 2 or 3).
     private const LAYOUTS = [0 => self::JOB, 4 => self::HORIZON];
@@ -40,9 +42,10 @@ final class Metadata
 
     public static function encode(#[\SensitiveParameter] array $payload): string
     {
-        $payload['data'] = array_values($payload['data']);
+        $values = array_values($payload);
+        $values[self::DATA_INDEX] = array_values($payload['data']);
 
-        return serialize(array_values($payload));
+        return serialize($values);
     }
 
     // The serialized values and their order are unchanged, so the byte

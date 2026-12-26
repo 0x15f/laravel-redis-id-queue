@@ -29,6 +29,7 @@ php tests/codec.php
 php tests/codec-performance.php "$horizon"
 php tests/packed.php "$horizon"
 php tests/metadata.php "$horizon"
+php tests/attributes.php "$horizon"
 php tests/required-codecs.php
 php -n tests/required-codecs.php missing
 php -n tests/required-codecs.php broken
