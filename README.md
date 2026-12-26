@@ -98,7 +98,9 @@ Publish the optional config file with `php artisan vendor:publish --tag=id-queue
 | `ID_QUEUE_LAZY_EVENTS` | `false` | [Defer raw Horizon event JSON](docs/Worker.md) for commands of 16 KiB or more on PHP 8.4+ |
 | `ID_QUEUE_PACK_ENCRYPTED` | `false` | Store eligible encrypted commands as binary in IQ3. Requires [compatible readers](docs/Encryption.md#pack-encrypted-commands) everywhere |
 | `ID_QUEUE_DASHBOARD` | `auto` | Follow the rollout or explicitly select `read`, `true` or `false` |
+| `ID_QUEUE_DASHBOARD_TIMESTAMPS` | `true` | Keep raw `created_at` and `updated_at` fields on compact history. [Check readers before disabling them](docs/History.md) |
 | `ID_QUEUE_MIRROR_BODIES` | `false` | [Keep a second body hash](docs/Storage.md) for automatic repair |
+| `ID_QUEUE_SPARSE_ATTEMPTS` | `false` | [Allocate attempt counters on first reservation](docs/Counters.md) for new jobs |
 | `ID_QUEUE_REUSE_PENDING` | `false` | [Copy the pending payload inside standalone Redis](OPERATIONS.md#reuse-a-pending-horizon-payload) to reduce dispatch traffic. Requires a shared connection and extra Redis CPU |
 | `ID_QUEUE_DASHBOARD_RECEIPTS` | `false` | [Recover interrupted Horizon updates](OPERATIONS.md#recover-interrupted-horizon-updates). Requires a scheduled repair task |
 

@@ -116,6 +116,112 @@ verify($tags->monitored($watch) === [], 'Expected an empty monitoring set after 
 $tags->monitor('history:probe');
 $probe = new HistoryProbe;
 
+// Only the two raw hash timestamps are optional. Horizon must still show
+// the same fields and fence an earlier dispatch of the same UUID.
+$original = $q->push($probe);
+$q->pop()->fire();
+verify(is_numeric($r->hget($original, 'created_at')) && is_numeric($r->hget($original, 'updated_at')),
+    'Default history lost its timestamps');
+$fields = array_keys((array) $jobs->getJobs([$original])->sole());
+config(['id-queue.dashboard_timestamps' => false]);
+$checkHistory = function (string $id, string $status, int $attempts) use ($jobs, $r, $fields): object {
+    verify(! $r->hexists($id, 'created_at') && ! $r->hexists($id, 'updated_at'),
+        "Unexpected raw timestamps on $status");
+    $record = $jobs->getJobs([$id])->sole();
+    $data = json_decode($record->payload, true, flags: JSON_THROW_ON_ERROR);
+    verify(array_keys((array) $record) === $fields && $record->id === $id && $record->status === $status
+        && $data['attempts'] === $attempts, "Changed Horizon fields on $status");
+    verify(is_numeric($data['pushedAt']) && $r->hget($id, 'iq_pushed') === (string) $data['pushedAt']
+        && $r->ttl($id) > 0, "Missing dispatch marker or retention on $status");
+
+    return $record;
+};
+$id = $q->push($probe);
+$checkHistory($id, 'pending', 0);
+$reserved = $q->pop();
+$record = $checkHistory($id, 'reserved', 1);
+verify(is_numeric($record->reserved_at), 'Lost reservation time');
+$late = new JobPayload($record->payload);
+$late->set(['pushedAt' => '1', 'attempts' => 9]);
+$jobs->completed(new DashboardPayload($late, 'history', 'orders'));
+$checkHistory($id, 'reserved', 1);
+$reserved->release(0);
+verify((string) $checkHistory($id, 'pending', 1)->delay === '0', 'Lost release delay');
+$q->pop()->fire();
+verify(is_numeric($checkHistory($id, 'completed', 2)->completed_at), 'Lost completion time');
+verify($jobs->getJobs([$original, $id])->pluck('id')->all() === [$original, $id], 'Mixed history page lost a job');
+
+// A worker may have reloaded configuration between two delayed dispatches.
+// Each row should follow its own layout through the same migration script.
+$lean = $q->later(0, $probe);
+config(['id-queue.dashboard_timestamps' => true]);
+$timed = $q->later(0, $probe);
+$r->hset($timed, 'updated_at', '1');
+config(['id-queue.dashboard_timestamps' => false]);
+$first = $q->pop();
+verify((float) $r->hget($timed, 'updated_at') > 1 && ! $r->hexists($lean, 'updated_at'),
+    'Mixed migration changed the timestamp layout');
+$first->fire();
+config(['id-queue.dashboard_timestamps' => true]);
+$q->pop()->fire();
+$checkHistory($lean, 'completed', 1);
+verify(is_numeric($r->hget($timed, 'created_at')) && is_numeric($r->hget($timed, 'updated_at')),
+    'Mixed workers lost the original timestamp layout');
+
+// queue:retry may use the same UUID as a record written before the switch.
+$raw = $jobs->getJobs([$timed])->sole()->payload;
+config(['id-queue.dashboard_timestamps' => false]);
+$q->pushRaw($raw);
+$checkHistory($timed, 'pending', 1);
+$q->pop()->fire();
+$checkHistory($timed, 'completed', 2);
+
+// Preserve timestamps if the repository requests them, and keep the legacy
+// JSON path intact even when the application opts out for compact records.
+$jobs->keys[] = 'updated_at';
+$requested = $q->push($probe);
+verify(is_numeric($r->hget($requested, 'created_at')) && is_numeric($r->hget($requested, 'updated_at')),
+    'Requested timestamps were omitted');
+array_pop($jobs->keys);
+$q->pop()->fire();
+$json = new JobPayload($raw);
+$jobs->pushed('history', 'orders', $json);
+verify($r->hget($timed, 'payload') === $raw && is_numeric($r->hget($timed, 'created_at'))
+    && is_numeric($r->hget($timed, 'updated_at')), 'JSON dispatch lost stock fields');
+$jobs->completed($json);
+
+// Old workers update only updated_at when reserving a timestamp-free job.
+// Keep that field current until its record expires or the UUID is reused.
+$id = $q->push($probe);
+$r->hset($id, 'updated_at', '1');
+$job = $q->pop();
+verify((float) $r->hget($id, 'updated_at') > 1, 'Mixed worker left a stale update time');
+$job->fire();
+$raw = $jobs->getJobs([$id])->sole()->payload;
+$r->hdel($id, 'status');
+$r->hset($id, 'created_at', '1');
+$q->pushRaw($raw);
+$checkHistory($id, 'pending', 1);
+$q->pop()->fire();
+$checkHistory($id, 'completed', 2);
+
+// Exercise both reservation and terminal rebuilds after hash expiry.
+foreach ([false, true] as $fail) {
+    $id = $q->push($probe);
+    $r->del($id);
+    $reserved = $q->pop();
+    $checkHistory($id, 'reserved', 1);
+    $r->del($id);
+    if ($fail) {
+        $reserved->fail(new RuntimeException('restore without timestamps'));
+        verify(is_numeric($checkHistory($id, 'failed', 1)->failed_at), 'Lost failure time');
+    } else {
+        $reserved->fire();
+        $checkHistory($id, 'completed', 1);
+    }
+}
+config(['id-queue.dashboard_timestamps' => true]);
+
 // Do not rely on the reservation event having reached the dashboard.
 // A release or completion must still replace a stale or absent counter.
 foreach ([null, '0', '1'] as $previous) {

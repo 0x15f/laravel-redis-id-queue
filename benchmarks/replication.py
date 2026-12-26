@@ -42,6 +42,8 @@ def prepare(source, path, expected):
     shutil.copy(bench.HERE / 'replication.php', script.parent)
     php = script.read_text()
     php = php.replace('$port !== 16419', '$port !== 16436')
+    php = php.replace("config(['id-queue.dashboard' => true]);",
+                      "config(['id-queue.dashboard' => true, 'id-queue.dashboard_timestamps' => getenv('BENCH_TRIM') !== '1']);")
     php = php.replace("'compress_encrypted' => true,", "'compress_encrypted' => true, "
                       "'pack_encrypted' => getenv('BENCH_PACK') === '1', "
                       "'sparse_attempts' => getenv('BENCH_SPARSE') === '1',")
@@ -60,6 +62,11 @@ if ($redis->hlen($key.':attempts') !== (getenv('BENCH_SPARSE') === '1' ? 0 : $n)
 }
 $drain = $links->measure(fn () => $drainJobs($n));
 $verify($n);
+foreach (['created_at', 'updated_at'] as $field) {
+    if ($client->hExists('bench:horizon:'.$ids[0], $field) !== (getenv('BENCH_TRIM') !== '1')) {
+        throw new RuntimeException('Unexpected timestamp fields');
+    }
+}
 $dashboard = $links->measure($readDashboard);
 $readDashboard(true);
 $links->verify($ids);
@@ -82,6 +89,7 @@ def run(args):
         for kind, size, encrypted, repeat, version in plan():
             script, digest = copies[version]
             env.update(BENCH_PACK=str(int(version == PACKED)), BENCH_ENCRYPTED=str(int(encrypted)),
+                       BENCH_TRIM=str(int(version in ('trimmed', 'trimmed-IQ3'))),
                        BENCH_SPARSE=str(int(version in ('sparse', 'sparse-IQ3'))))
             pin = [] if args.cpu is None else ['taskset', '-c', str(args.cpu)]
             cmd = [*pin, 'php', '-d', 'memory_limit=512M', '-d', 'opcache.enable_cli=0',
@@ -151,7 +159,12 @@ if __name__ == '__main__':
     comparison = parser.add_mutually_exclusive_group()
     comparison.add_argument('--candidate-sha256', help='Compare this fingerprint against v0.3.0 and 497c9e1')
     comparison.add_argument('--counters', action='store_true', help='Compare sparse attempts with v0.3.0 and c5ff423')
+    comparison.add_argument('--history', action='store_true', help='Compare raw timestamps with v0.3.0 and 9d94d09')
     args = parser.parse_args()
+    if args.history:
+        from counters import HISTORY
+        REFERENCES = {'v0.3.0': HISTORY['v0.3.0'], '9d94d09': HISTORY['9d94d09'], 'trimmed': HISTORY['default']}
+        PACKED = 'trimmed-IQ3'
     if args.counters:
         from counters import SOURCES
         REFERENCES = {'v0.3.0': SOURCES['v0.3.0'], 'c5ff423': SOURCES['c5ff423'], 'sparse': SOURCES['dense']}

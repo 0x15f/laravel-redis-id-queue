@@ -59,6 +59,16 @@ final class DashboardRepository extends RedisJobRepository
         return str_replace(',', '.', microtime(true));
     }
 
+    // Horizon 5.52 omits these two fields from its public job projections.
+    // Preserve them for JSON writers and if a future reader asks for either.
+    private function keepTimestamps($connection, JobPayload $payload, ?Config $config = null): bool
+    {
+        return ($config ?? config())->get('id-queue.dashboard_timestamps') !== false
+            || $this->legacyEvent($connection, $payload)
+            || in_array('created_at', $this->keys, true)
+            || in_array('updated_at', $this->keys, true);
+    }
+
     private function expires(int $minutes): int
     {
         // Horizon retention uses elapsed minutes. Keep Carbon's test clock
@@ -85,24 +95,38 @@ final class DashboardRepository extends RedisJobRepository
         }
 
         $redis = $this->connection();
+        // Keep both switches in the existing one-byte script argument.
+        $flags = (int) (bool) $config->get("queue.connections.$connection.dashboard_receipts");
+        if (! $this->keepTimestamps($connection, $payload, $config)) {
+            $flags |= 2;
+        }
         $stored = Script::run($redis, <<<'LUA'
+local flags = tonumber(ARGV[9]) -- bit 0: receipts, bit 1: omit raw timestamps
 local status = redis.call('hexists', KEYS[1], 'status')
 if status == 1 and #KEYS > 3 then
     for i = 4, #KEYS do redis.call('zrem', KEYS[i], ARGV[1]) end
     redis.call('hdel', KEYS[1], 'failed_at', 'exception', 'context', 'completed_at', 'reserved_at', 'delay')
-elseif status == 1 and ARGV[9] == '1' then
+elseif status == 1 and flags % 2 == 1 then
     return 0
+end
+local times
+if flags >= 2 then
+    times = {}
+    -- A retry can reuse the UUID of a record written with timestamps.
+    if status == 1 or #KEYS > 3 then redis.call('hdel', KEYS[1], 'created_at', 'updated_at') end
+else
+    times = {'created_at', ARGV[2], 'updated_at', ARGV[2]}
 end
 redis.call('zadd', KEYS[2], -ARGV[2], ARGV[1])
 redis.call('zadd', KEYS[3], -ARGV[2], ARGV[1])
 redis.call('hset', KEYS[1], 'id', ARGV[1], 'connection', ARGV[3], 'queue', ARGV[4],
     'name', ARGV[5], 'status', 'pending', 'payload', ARGV[6], 'iq_attempts', ARGV[7],
-    'created_at', ARGV[2], 'updated_at', ARGV[2], 'iq_pushed', ARGV[10])
+    'iq_pushed', ARGV[10], unpack(times))
 return redis.call('expireat', KEYS[1], ARGV[8])
 LUA, count($keys), ...array_merge($keys, [$payload->id(), $this->timestamp(),
             $connection, $queue, $payload->displayName(), $this->frame($connection, $payload),
             $payload->decoded['attempts'] ?? 0, $this->expires($this->pendingJobExpires),
-            $config->get("queue.connections.$connection.dashboard_receipts") ? '1' : '0', $payload->decoded['pushedAt'] ?? '']));
+            $flags, $payload->decoded['pushedAt'] ?? '']));
         // Only standalone queues using Horizon's named Redis connection can
         // copy the pending frame. Bound the work performed inside Redis Lua.
         if ($stored && $payload instanceof DashboardPayload && $config->get('id-queue.reuse_pending') === true
@@ -134,7 +158,8 @@ LUA, count($keys), ...array_merge($keys, [$payload->id(), $this->timestamp(),
             $keys[] = 'recent_jobs';
             $keys[] = 'pending_jobs';
             array_push($args, $payload->id(), $connection, $queue, $payload->displayName(),
-                $this->frame($connection, $payload), $this->expires($this->pendingJobExpires));
+                $this->frame($connection, $payload), $this->expires($this->pendingJobExpires),
+                (int) $this->keepTimestamps($connection, $payload));
         }
 
         $missing = Script::run($this->connection(), <<<'LUA'
@@ -143,30 +168,43 @@ local restore = ARGV[3] == '1'
 for i = 1, restore and 1 or #KEYS do
     local key = KEYS[i]
     local attempt, pushed, json = ARGV[i * 3 + 1], ARGV[i * 3 + 2], ARGV[i * 3 + 3]
-    local fields = redis.call('hmget', key, 'status', 'iq_attempts', 'iq_pushed', 'id')
+    local fields = redis.call('hmget', key, 'status', 'iq_attempts', 'iq_pushed', 'id', 'created_at', 'updated_at')
     local status, previous, active = fields[1], tonumber(fields[2]) or -1, fields[3]
     local same = not active or active == '' or pushed == '' or pushed == active
     if same and status ~= 'completed' and status ~= 'failed' and previous <= tonumber(attempt) then
         local complete = previous >= 0 and fields[4] and redis.call('hexists', key, 'payload') == 1
+        -- Follow the producer's choice across rolling upgrades and mixed batches.
+        -- An older worker can add updated_at on its own during a rollout.
+        local timed = fields[5] or fields[6]
         if not complete and restore then
+            timed = timed or ARGV[13] == '1'
             redis.call('zadd', KEYS[2], -ARGV[1], ARGV[7])
             redis.call('zadd', KEYS[3], -ARGV[1], ARGV[7])
             redis.call('hset', key, 'id', ARGV[7], 'connection', ARGV[8], 'queue', ARGV[9],
-                'name', ARGV[10], 'payload', ARGV[11], 'created_at', ARGV[1], 'iq_pushed', pushed)
+                'name', ARGV[10], 'payload', ARGV[11], 'iq_pushed', pushed,
+                unpack(timed and {'created_at', ARGV[1]} or {}))
         end
         if not complete and not restore then
             missing[#missing + 1] = i
         else
             if json ~= '' and complete then redis.call('hset', key, 'payload', json) end
             if ARGV[2] == '' then
-                redis.call('hset', key, 'status', 'reserved', 'iq_attempts', attempt,
-                    'updated_at', ARGV[1], 'reserved_at', ARGV[1])
-            elseif fields[2] == attempt then
-                -- A release or migration usually retains the attempt number.
-                redis.call('hset', key, 'status', 'pending', 'updated_at', ARGV[1], 'delay', ARGV[2])
+                if timed then
+                    redis.call('hset', key, 'status', 'reserved', 'iq_attempts', attempt,
+                        'updated_at', ARGV[1], 'reserved_at', ARGV[1])
+                else
+                    redis.call('hset', key, 'status', 'reserved', 'iq_attempts', attempt, 'reserved_at', ARGV[1])
+                end
             else
-                redis.call('hset', key, 'status', 'pending', 'iq_attempts', attempt,
-                    'updated_at', ARGV[1], 'delay', ARGV[2])
+                -- A migration usually retains both the pending status and counter.
+                local update = timed and {'updated_at', ARGV[1]} or {}
+                if fields[2] ~= attempt then
+                    redis.call('hset', key, 'status', 'pending', 'iq_attempts', attempt, 'delay', ARGV[2], unpack(update))
+                elseif status ~= 'pending' then
+                    redis.call('hset', key, 'status', 'pending', 'delay', ARGV[2], unpack(update))
+                else
+                    redis.call('hset', key, 'delay', ARGV[2], unpack(update))
+                end
             end
             if not complete then redis.call('expireat', key, ARGV[12]) end
         end
@@ -297,7 +335,8 @@ if previous < 0 or not fields[4] or redis.call('hexists', KEYS[1], 'payload') ==
     local offset = failed and 9 or 7
     if not ARGV[offset] then return -1 end
     redis.call('hset', KEYS[1], 'id', ARGV[1], 'connection', ARGV[offset], 'queue', ARGV[offset+1],
-        'name', ARGV[offset+2], 'payload', ARGV[offset+3], 'created_at', ARGV[2], 'iq_pushed', ARGV[6])
+        'name', ARGV[offset+2], 'payload', ARGV[offset+3], 'iq_pushed', ARGV[6],
+        unpack(ARGV[offset+4] == '1' and {'created_at', ARGV[2]} or {}))
 end
 redis.call('zadd', KEYS[2], -ARGV[2], ARGV[1])
 redis.call('zrem', KEYS[3], ARGV[1])
@@ -320,7 +359,8 @@ return 1
 LUA;
         $result = Script::run($this->connection(), $script, count($keys), ...$keys, ...$args);
         if ($result === -1) {
-            array_push($args, $connection, $queue, $payload->displayName(), $this->frame($connection, $payload));
+            array_push($args, $connection, $queue, $payload->displayName(), $this->frame($connection, $payload),
+                (int) $this->keepTimestamps($connection, $payload));
             $result = Script::run($this->connection(), $script, count($keys), ...$keys, ...$args);
         }
 
