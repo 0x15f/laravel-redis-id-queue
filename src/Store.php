@@ -33,7 +33,7 @@ final class Store
 
     private function run(string $script, int $keys, mixed ...$args): mixed
     {
-        return Script::run($this->redis, $script, $keys, ...$args);
+        return Script::runArgs($this->redis, $script, $keys, $args);
     }
 
     /** A missing decoder is a worker fault. Return the intact job without counting an attempt. */
@@ -100,7 +100,7 @@ LUA;
         }
         if ($added === -1) {
             array_push($keys, $id, $body, $initial, (string) $availableAt, (int) $this->mirrorBodies);
-            $added = $this->run(self::PUSH, 5, ...$keys);
+            $added = Script::runArgs($this->redis, self::PUSH, 5, $keys);
         }
 
         if (! $added) {
@@ -335,7 +335,7 @@ LUA, 2, $this->base.':leases', $this->base.':bodies', $id, $token, $backup);
             $args[] = $due;
         }
 
-        $result = $this->run(<<<'LUA'
+        $result = Script::runArgs($this->redis, <<<'LUA'
 if redis.call('hget', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
 redis.call('hlen', KEYS[3])
 redis.call('hlen', KEYS[4])
@@ -356,7 +356,7 @@ redis.call('hdel', KEYS[3], ARGV[1])
 redis.call('hdel', KEYS[4], ARGV[1])
 if mirrored then redis.call('hdel', KEYS[5], ARGV[1]) end
 return 1
-LUA, count($keys), ...$keys, ...$args);
+LUA, count($keys), array_merge($keys, $args));
 
         if ($result === -1) {
             throw new RuntimeException("Missing queue body for {$id}. Cannot save a completion receipt.");

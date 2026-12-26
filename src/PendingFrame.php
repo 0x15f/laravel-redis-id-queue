@@ -7,8 +7,6 @@ namespace IdQueue;
 use IdQueue\Compatibility\Framework;
 use Illuminate\Redis\Connections\Connection;
 use Predis\Client;
-use Predis\Command\Processor\KeyPrefixProcessor;
-use Predis\Command\RedisFactory;
 use Redis;
 use RedisException;
 use RuntimeException;
@@ -38,21 +36,9 @@ final class PendingFrame
         if ($client::class === Redis::class) {
             return (string) $client->getOption(Redis::OPT_PREFIX);
         }
-        if ($client::class === Client::class) {
-            // executeRaw bypasses processors. Custom command mappings and
-            // tenant prefixers must continue through the normal client path.
-            $factory = $client->getCommandFactory();
-            $prefix = $client->getOptions()->prefix;
-            if ($factory::class === RedisFactory::class && method_exists($factory, 'getProcessor')
-                && $factory->getProcessor() === $prefix
-                && ($prefix === null || (is_object($prefix) && $prefix::class === KeyPrefixProcessor::class))
-                && $factory->getCommandClass('EVAL') === \Predis\Command\Redis\EVAL_::class
-                && $factory->getCommandClass('EVALSHA') === \Predis\Command\Redis\EVALSHA::class) {
-                return (string) $prefix;
-            }
-        }
 
-        return null;
+        return $client::class === Client::class && Script::standardKeys($connection)
+            ? (string) $client->getOptions()->prefix : null;
     }
 
     /**

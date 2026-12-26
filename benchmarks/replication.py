@@ -160,7 +160,12 @@ if __name__ == '__main__':
     comparison.add_argument('--candidate-sha256', help='Compare this fingerprint against v0.3.0 and 497c9e1')
     comparison.add_argument('--counters', action='store_true', help='Compare sparse attempts with v0.3.0 and c5ff423')
     comparison.add_argument('--history', action='store_true', help='Compare raw timestamps with v0.3.0 and 9d94d09')
+    comparison.add_argument('--delivery', action='store_true', help='Compare default settings with v0.3.0 and 1be184a')
     args = parser.parse_args()
+    if args.delivery:
+        from counters import DELIVERY
+        REFERENCES = DELIVERY
+        PACKED = 'delivery-IQ3'
     if args.history:
         from counters import HISTORY
         REFERENCES = {'v0.3.0': HISTORY['v0.3.0'], '9d94d09': HISTORY['9d94d09'], 'trimmed': HISTORY['default']}

@@ -295,7 +295,7 @@ final class IdQueue extends RedisQueue
                 if ($snapshot !== null) {
                     $migration->payloads->push($snapshot->dashboard($payload->decoded, $this->getConnectionName(), $name));
                 } else {
-                    $payload->value = json_encode($payload->decoded, $flags);
+                    $payload->value = EventJson::encode($payload->decoded);
                     $migration->payloads->push(new DashboardPayload($payload, $this->getConnectionName(), $name));
                 }
             } catch (Throwable $error) {
@@ -440,7 +440,8 @@ final class IdQueue extends RedisQueue
             $name = $job->reservationQueue ?? $this->name($queue);
             $receipts = $this->receipts($name);
             $job->acknowledged = $this->resolvedStore($name)->ack(
-                $job->member, $job->token, $receipts ? DashboardReceipts::header($job) : null, $this->currentTime() + 60
+                $job->member, $job->token, $receipts ? DashboardReceipts::header($job) : null,
+                $receipts ? $this->currentTime() + 60 : 0
             );
             if ($job->acknowledged && $this->horizon) {
                 $this->reservedEvent($name, new JobDeleted($job, '{}'), $job);

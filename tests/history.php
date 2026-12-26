@@ -98,6 +98,9 @@ $q = app('queue')->connection('history');
 $jobs = app(JobRepository::class);
 $tags = app(TagRepository::class);
 $r = app('redis')->connection('horizon');
+if ($client === 'phpredis' || method_exists($r->client()->getCommandFactory(), 'getProcessor')) {
+    verify(\IdQueue\Script::standardKeys($r), 'Stock Redis client did not use the compact ID argument');
+}
 verify($jobs instanceof DashboardRepository && \IdQueue\Compatibility\Framework::isCluster($r) === $cluster, 'Unexpected dashboard repository');
 $watch = ['first' => 'history:1', 3 => 'missing', 7 => 'history:1', 'last' => "history:\0tag"];
 verify($tags->monitored([]) === [] && $tags->monitored($watch) === [], 'Expected no monitored tags');
@@ -290,6 +293,78 @@ verify(str_starts_with($r->hget($parent, 'payload'), "IQ\x02"), 'Lost encrypted 
 $failed = $jobs->findFailed($parent);
 $body = json_decode($failed->payload, true, flags: JSON_THROW_ON_ERROR);
 verify(app(Encrypter::class)->decrypt($body['data']['command']) === serialize($probe), 'Unreadable restored command');
+
+// A raw producer may use any string ID. Neither the Redis prefix nor the
+// shape of a Laravel-generated UUID should affect hashes or index members.
+$failedIndexes = ['failed_jobs', 'recent_failed_jobs', 'failed:history:probe'];
+foreach (['0', '000123', '92233720368547758081', '注文:{east}/café:?#', str_repeat('long:', 64).'end'] as $custom) {
+    $raw = json_encode(array_replace($body, [
+        'id' => $custom, 'uuid' => $custom, 'attempts' => 0,
+    ]), JSON_THROW_ON_ERROR);
+    verify($q->pushRaw($raw) === $custom && $r->hget($custom, 'id') === $custom,
+        'Raw dispatch changed the job ID');
+    foreach (['recent_jobs', 'pending_jobs'] as $index) {
+        verify(is_numeric($r->zscore($index, $custom)), "Missing exact ID in $index");
+    }
+    $r->del($custom);
+    $job = $q->pop();
+    verify($job->getJobId() === $custom && $r->hget($custom, 'id') === $custom,
+        'Reservation rebuilt the wrong job ID');
+    $r->del($custom);
+    $job->fail(new RuntimeException('custom ID failure'));
+    verify($jobs->findFailed($custom)?->id === $custom && ! is_numeric($r->zscore('pending_jobs', $custom)),
+        'Failure rebuilt the wrong ID or left it pending');
+    foreach ($failedIndexes as $index) {
+        verify(is_numeric($r->zscore($index, $custom)), "Missing failed ID in $index");
+    }
+
+    $q->pushRaw($raw);
+    foreach ($failedIndexes as $index) {
+        verify(! is_numeric($r->zscore($index, $custom)), "Retry retained the old ID in $index");
+    }
+    $job = $q->pop();
+    $r->del($custom);
+    $job->fire();
+    $completed = $jobs->getJobs([$custom])->sole();
+    verify($completed->id === $custom && $completed->status === 'completed'
+        && ! is_numeric($r->zscore('pending_jobs', $custom)), 'Retry lost the exact job ID');
+    foreach (['completed_jobs', 'monitored_jobs'] as $index) {
+        verify(is_numeric($r->zscore($index, $custom)), "Missing completed ID in $index");
+    }
+}
+
+// A custom processor can add a suffix instead of just a prefix. Index
+// members must always contain the original ID, even on a warm connection.
+if ($client === 'predis' && method_exists($r->client()->getCommandFactory(), 'getProcessor')) {
+    $factory = $r->client()->getCommandFactory();
+    $processor = $factory->getProcessor();
+    $custom = '=000123';
+    $event = new DashboardPayload(new JobPayload(json_encode(array_replace($body, [
+        'id' => $custom, 'uuid' => $custom, 'attempts' => 1,
+    ]), JSON_THROW_ON_ERROR)), 'history', 'orders');
+    try {
+        $factory->setProcessor(new class((string) $processor) extends \Predis\Command\Processor\KeyPrefixProcessor
+        {
+            public function process(\Predis\Command\CommandInterface $command): void
+            {
+                parent::process($command);
+                if (in_array($command->getId(), ['EVALSHA', 'EVAL'], true)) {
+                    $args = $command->getArguments();
+                    $args[2] .= ':suffix';
+                    $command->setRawArguments($args);
+                }
+            }
+        });
+        verify(! \IdQueue\Script::standardKeys($r), 'Custom processor incorrectly used a key suffix');
+        $jobs->pushed('history', 'orders', $event);
+        $jobs->completed($event);
+    } finally {
+        $factory->setProcessor($processor);
+    }
+    verify($r->hget($custom.':suffix', 'id') === $custom
+        && is_numeric($r->zscore('recent_jobs', $custom)) && is_numeric($r->zscore('completed_jobs', $custom)),
+        'Custom key processor changed the indexed job ID');
+}
 
 // Horizon creates the link after publishing. Both completion orders must
 // produce the same history, and repeating a link must not reset its status.

@@ -102,7 +102,7 @@ final class Job extends RedisJob
 
     public function getRawBody()
     {
-        return $this->job ??= json_encode($this->decoded, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+        return $this->job ??= EventJson::encode($this->decoded);
     }
 
     /** @internal Share one immutable snapshot across reservation, release and deletion. */
@@ -120,9 +120,8 @@ final class Job extends RedisJob
 
     public function getReservedJob()
     {
-        return $this->reserved ??= $this->eventJson?->value() ?? json_encode(
-            array_replace($this->decoded, ['attempts' => $this->attempts()]),
-            JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR
+        return $this->reserved ??= $this->eventJson?->value() ?? EventJson::encode(
+            array_replace($this->decoded, ['attempts' => $this->attempts()])
         );
     }
 }

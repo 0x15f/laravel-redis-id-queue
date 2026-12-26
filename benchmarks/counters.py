@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 from collections import defaultdict
+from itertools import permutations
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
@@ -26,6 +27,11 @@ HISTORY = {
     '9d94d09': SOURCES['dense'],
     'default': '8a92723136053396379a6bd170399fc7e3d66e15a02194341c5bbe2095c4f47f',
 }
+DELIVERY = {
+    'v0.3.0': SOURCES['v0.3.0'],
+    '1be184a': HISTORY['default'],
+    'delivery': '14c941af26d60e3f1b663b8197393a0611d5c723db385c36371a4fa96f8023ff',
+}
 HISTORY_CASES = [
     ('catalog', 256, 150, False),
     ('catalog', 4096, 100, False),
@@ -35,24 +41,26 @@ HISTORY_CASES = [
 KEY = 'bench:queue:idq:{default}'
 
 
-def plan(history=False):
-    versions = (*HISTORY, 'trimmed') if history else VERSIONS
-    cases = HISTORY_CASES if history else [(*case, False) for case in CASES]
+def plan(args):
+    versions = (*HISTORY, 'trimmed') if args.history else VERSIONS
+    cases = HISTORY_CASES if args.history or args.delivery else [(*case, False) for case in CASES]
+    orders = list(permutations(DELIVERY)) if args.delivery else [
+        [versions[(pos + i) % 4] for pos in (0, 1, 3, 2)] for i in range(4)]
     for client in ('phpredis', 'predis'):
         for kind, size, count, monitored in cases:
             for encrypted in (False, True):
-                for i in range(4):
-                    for pos in (0, 1, 3, 2):
-                        yield client, kind, size, count, encrypted, i + 1, versions[(pos + i) % 4], monitored
+                for repeat, order in enumerate(orders, 1):
+                    for version in order:
+                        yield client, kind, size, count, encrypted, repeat, version, monitored
 
 
-def prepare(source, target, version, history=False):
+def prepare(source, target, version, sources):
     script, digest = performance.snapshot(source, target)
-    if digest != (HISTORY if history else SOURCES)[version]:
+    if digest != sources[version]:
         raise ValueError('Unexpected source for ' + version)
     subprocess.run(['patch', '--batch', '-p0', '-i', performance.HERE / 'memory.patch'],
                    cwd=script.parent, check=True)
-    if history:
+    if sources is not SOURCES:
         php = script.read_text().replace("|| $codec !== 'zstd' || $monitored", "|| $codec !== 'zstd'")
         php = php.replace("config(['id-queue.dashboard' => true]);",
                           "config(['id-queue.dashboard' => true, 'id-queue.dashboard_timestamps' => getenv('BENCH_TRIM') !== '1']);")
@@ -80,13 +88,13 @@ def run(args):
     env.update(REDIS_PORT='16386', BENCH_DISPOSABLE_REDIS_PORT='16386', BENCH_REDIS_ID=args.run_id, BENCH_TAGS='0')
     root = args.horizon.resolve()
     with TemporaryDirectory() as tmp, args.raw.open('x') as out:
-        trees = zip(HISTORY if args.history else SOURCES, (args.baseline, args.previous, performance.HERE.parent), strict=True)
-        copies = {v: prepare(src, Path(tmp) / v, v, args.history) for v, src in trees}
+        trees = zip(args.sources, (args.baseline, args.previous, performance.HERE.parent), strict=True)
+        copies = {v: prepare(src, Path(tmp) / v, v, args.sources) for v, src in trees}
         if args.history:
             copies['trimmed'] = copies['default']
-        else:
+        elif not args.delivery:
             copies['sparse'] = copies['dense']
-        for client, kind, size, count, encrypted, repeat, version, monitored in plan(args.history):
+        for client, kind, size, count, encrypted, repeat, version, monitored in plan(args):
             script, digest = copies[version]
             env.update(REDIS_CLIENT=client, BENCH_ENCRYPTED=str(int(encrypted)),
                        BENCH_SPARSE=str(int(version == 'sparse')), BENCH_TRIM=str(int(version == 'trimmed')),
@@ -104,12 +112,13 @@ def run(args):
             print(client, kind, size, count, encrypted, repeat, version, flush=True)
 
 
-def compare_history(medians):
+def compare_history(medians, delivery):
     """Give each measured case equal weight, independent of batch size."""
     columns = ('jobs_s', 'php_us', 'redis_us', 'php_extra_B', 'resp_B', 'queued_B', 'retained_B', 'record_B')
     print('Reference target cases faster', *columns)
-    for reference, target in [('v0.3.0', 'trimmed'), ('9d94d09', 'trimmed'),
-                              ('default', 'trimmed'), ('9d94d09', 'default')]:
+    comparisons = [('v0.3.0', 'delivery'), ('1be184a', 'delivery')] if delivery else [
+        ('v0.3.0', 'trimmed'), ('9d94d09', 'trimmed'), ('default', 'trimmed'), ('9d94d09', 'default')]
+    for reference, target in comparisons:
         changes = defaultdict(list)
         for key, metrics in medians.items():
             if key[-1] != target:
@@ -125,11 +134,11 @@ def summarize(args):
     groups = defaultdict(list)
     fields = ('transport', 'kind', 'size', 'n', 'encrypted', 'repeat', 'version', 'monitored')
     with args.raw.open() as source:
-        for case, row in zip(plan(args.history), map(json.loads, source), strict=True):
+        for case, row in zip(plan(args), map(json.loads, source), strict=True):
             n, version = row['n'], row['version']
             before, queued, retained = row['memory']
             attempts = queued[1].get(KEY + ':attempts', 0)
-            expected = (HISTORY if args.history else SOURCES)[{'sparse': 'dense', 'trimmed': 'default'}.get(version, version)]
+            expected = args.sources[{'sparse': 'dense', 'trimmed': 'default'}.get(version, version)]
             monitored = row['monitored']
             if (tuple(row[k] for k in fields) != case or row['codec'] != 'zstd'
                     or row['source_sha256'] != expected
@@ -141,8 +150,10 @@ def summarize(args):
                 raise ValueError(f'Unexpected sample {case}')
             metrics = performance.measure(row)
             data = {k: metrics[k] for k in ('jobs_s', 'php_us', 'redis_us', 'php_extra_B', 'resp_B', 'full_cpu_us')}
-            if args.history:
+            if args.history or args.delivery:
                 data.update(monitored=int(monitored), record_B=retained[1]['record']/n)
+            if args.delivery:
+                data.update({k: metrics[k] for k in ('enqueue_B', 'drain_B', 'read_B', 'read_php_us', 'read_extra_B')})
             data.update(queued_B=queued[2]/n, attempts_B=attempts/n, retained_B=retained[2]/n,
                         queue_only_B=sum(v for k, v in queued[1].items() if k.startswith(KEY))/n,
                         operations=sum(row[p]['redis']['commands'] for p in ('enqueue', 'drain'))/n)
@@ -152,13 +163,13 @@ def summarize(args):
         writer = csv.writer(out, lineterminator='\n')
         writer.writerow([*fields[:5], 'version', *data])
         for key, samples in groups.items():
-            if len(samples) != 4:
-                raise ValueError('Expected four samples for each case')
+            if len(samples) != (6 if args.delivery else 4):
+                raise ValueError('Unexpected number of samples for case')
             medians[key] = {k: round(median(s[k] for s in samples), 4) for k in data}
             writer.writerow([*key, *medians[key].values()])
     print(sum(k[3] * len(g) for k, g in groups.items()), 'verified jobs')
-    if args.history:
-        compare_history(medians)
+    if args.history or args.delivery:
+        compare_history(medians, args.delivery)
 
 
 if __name__ == '__main__':
@@ -169,12 +180,15 @@ if __name__ == '__main__':
     parser.add_argument('--baseline', type=Path)
     parser.add_argument('--previous', type=Path)
     parser.add_argument('--run-id', help='Run ID from the private socket of your disposable instance')
-    parser.add_argument('--history', action='store_true', help='Measure raw Horizon timestamps against 9d94d09')
-    parser.add_argument('--tag-retest', action='store_true', help='Repeat monitored cases with three times as many jobs')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--history', action='store_true', help='Measure raw Horizon timestamps against 9d94d09')
+    mode.add_argument('--tag-retest', action='store_true', help='Repeat monitored cases with three times as many jobs')
+    mode.add_argument('--delivery', action='store_true', help='Measure default settings against 1be184a in all six orders')
     args = parser.parse_args()
     if args.tag_retest:
         args.history = True
         HISTORY_CASES = [('catalog', 4096, 375, True)]
+    args.sources = DELIVERY if args.delivery else HISTORY if args.history else SOURCES
     if args.horizon:
         if not all((args.baseline, args.previous, args.run_id)):
             parser.error('Provide both source trees and the disposable run ID')

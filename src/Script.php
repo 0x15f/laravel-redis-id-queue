@@ -4,6 +4,9 @@ namespace IdQueue;
 
 use IdQueue\Compatibility\Framework;
 use Illuminate\Redis\Connections\Connection;
+use Predis\Client;
+use Predis\Command\Processor\KeyPrefixProcessor;
+use Predis\Command\RedisFactory;
 use Predis\Response\ErrorInterface;
 use Predis\Response\ServerException;
 use RuntimeException;
@@ -16,11 +19,38 @@ final class Script
      */
     public static function run(Connection $connection, string $script, int $keys, mixed ...$args): mixed
     {
+        return self::runArgs($connection, $script, $keys, $args);
+    }
+
+    /** @internal Avoid unpacking a list just to collect it again. */
+    public static function runArgs(Connection $connection, string $script, int $keys, array $args): mixed
+    {
         if (Framework::isCluster($connection)) {
             return ClusterRecovery::run($connection, fn () => self::execute($connection, $script, $keys, $args));
         }
 
         return self::execute($connection, $script, $keys, $args);
+    }
+
+    /** Custom command processors may rewrite the entire key instead of prepending a prefix. */
+    public static function standardKeys(Connection $connection): bool
+    {
+        $client = $connection->client();
+        if ($client::class === \Redis::class || $client::class === \RedisCluster::class) {
+            return true;
+        }
+        if ($client::class !== Client::class) {
+            return false;
+        }
+
+        $factory = $client->getCommandFactory();
+        $prefix = $client->getOptions()->prefix;
+
+        return $factory::class === RedisFactory::class && method_exists($factory, 'getProcessor')
+            && $factory->getProcessor() === $prefix
+            && ($prefix === null || (is_object($prefix) && $prefix::class === KeyPrefixProcessor::class))
+            && $factory->getCommandClass('EVAL') === \Predis\Command\Redis\EVAL_::class
+            && $factory->getCommandClass('EVALSHA') === \Predis\Command\Redis\EVALSHA::class;
     }
 
     /** @internal */

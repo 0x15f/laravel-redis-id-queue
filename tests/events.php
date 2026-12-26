@@ -53,6 +53,26 @@ function sample(): string
 }
 
 $data = ['data' => ['command' => sample()], 'ratio' => 1.23456789, 'id' => 'event'];
+$flags = JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR;
+$safe = str_repeat('aB0+', 4096);
+foreach ([$safe, substr($safe, 1), $safe.'==', $safe.'/', $safe.'\\', $safe.'"',
+    $safe."\r\n\t\0", $safe.'é', sample(), null, 123] as $value) {
+    $payload = ['name' => 'café', 'data' => ['command' => $value, 'name' => 'job'], 'ratio' => 1.5];
+    foreach ([$payload, ['hook' => ['command' => '']] + $payload] as $input) {
+        verify(EventJson::encode($input) === json_encode($input, $flags), 'Eager command JSON changed');
+    }
+}
+$ref = ['command' => &$safe];
+$input = ['data' => &$ref];
+verify(EventJson::encode($input) === json_encode($input, $flags) && strlen($safe) === 16384,
+    'Eager JSON changed referenced data');
+try {
+    EventJson::encode(['data' => ['command' => $safe."\xff"]]);
+    throw new RuntimeException('Invalid UTF-8 command accepted');
+} catch (JsonException $error) {
+    verify($error->getCode() === JSON_ERROR_UTF8, 'Unexpected encoding error');
+}
+unset($ref, $input, $safe);
 foreach (['short', sample()."\xff"] as $command) {
     $changed = $data;
     $changed['data']['command'] = $command;

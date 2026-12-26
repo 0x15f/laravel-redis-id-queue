@@ -27,6 +27,37 @@ final class EventJson
     ) {
     }
 
+    /**
+     * Encode a validated queue payload for Laravel and Horizon. A large
+     * encrypted command often consists entirely of JSON-safe ASCII. In
+     * that case encode just the metadata and copy the command into place.
+     */
+    public static function encode(#[\SensitiveParameter] array $data): string
+    {
+        $flags = JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR;
+        $command = $data['data']['command'] ?? null;
+        if (is_string($command) && strlen($command) >= 16384 && ! str_starts_with($command, 'O:')
+            && is_array($data['data'])
+            && ! ReflectionReference::fromArrayElement($data, 'data')
+            && ! ReflectionReference::fromArrayElement($data['data'], 'command')
+            // Reject slash-bearing Base64 before scanning the full alphabet.
+            && ! str_contains($command, '/')
+            && strspn($command, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+=') === strlen($command)) {
+            $data['data']['command'] = '';
+            $metadata = json_encode($data, $flags);
+            $marker = '"command":""';
+            $start = strpos($metadata, $marker);
+            if ($start !== false && strpos($metadata, $marker, $start + 1) === false) {
+                return substr_replace($metadata, $command, $start + strlen($marker) - 1, 0);
+            }
+
+            // Another command field from a payload hook made the slot ambiguous.
+            $data['data']['command'] = $command;
+        }
+
+        return json_encode($data, $flags);
+    }
+
     public static function capture(#[\SensitiveParameter] array $data, int $flags = 0): ?self
     {
         $command = $data['data']['command'] ?? null;

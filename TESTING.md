@@ -2,7 +2,7 @@
 
 Run the commands from the repository root in one Bash session. The [recorded results](BENCHMARK.md) can be rebuilt offline with Python 3.10+ and its standard library. A fresh run also needs PHP, Testbench and isolated Redis instances.
 
-For per-key Redis storage and mixed-version workers, reproduce [Horizon history](docs/History.md#reproduce) and [sparse attempt counters](docs/Counters.md#reproduce). Earlier comparisons cover [successful jobs and replication](docs/Success.md#reproduce), [migration payload reuse](docs/Reservations.md#reproduce), [full-job replication](docs/Replication.md#reproduce), [queue and Horizon measurements](docs/Redis.md#reproduce), [migration with a replica](docs/MigrationCosts.md#reproduce) and [small job threshold tests](docs/Thresholds.md#reproduce).
+For the latest comparison, reproduce [queue delivery and JSON encoding](docs/Delivery.md#reproduce). The [Horizon history](docs/History.md#reproduce) and [sparse attempt counters](docs/Counters.md#reproduce) runs isolate optional memory settings. Earlier comparisons cover [successful jobs and replication](docs/Success.md#reproduce), [migration payload reuse](docs/Reservations.md#reproduce), [full-job replication](docs/Replication.md#reproduce), [queue and Horizon measurements](docs/Redis.md#reproduce), [migration with a replica](docs/MigrationCosts.md#reproduce) and [small job threshold tests](docs/Thresholds.md#reproduce).
 
 If the concurrency test records 400 completions but hangs while waiting for its child processes, try running the test CLI without the gRPC extension. The local PHP 8.4.23 fixture completed the same test with only that extension removed. Keep the application's PHP configuration unchanged.
 

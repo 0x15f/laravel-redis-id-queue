@@ -6,6 +6,7 @@ use Carbon\CarbonImmutable;
 use IdQueue\Compatibility\Framework;
 use Illuminate\Contracts\Config\Repository as Config;
 use Illuminate\Contracts\Redis\Factory;
+use Illuminate\Redis\Connections\Connection;
 use Illuminate\Support\Collection;
 use Laravel\Horizon\JobPayload;
 use Laravel\Horizon\Repositories\RedisJobRepository;
@@ -76,6 +77,13 @@ final class DashboardRepository extends RedisJobRepository
         return CarbonImmutable::now()->getTimestamp() + $minutes * 60;
     }
 
+    // KEYS[1] already carries the ID. The byte length excludes any Redis
+    // prefix. A custom key processor gets a literal marked with "=" instead.
+    private static function idArgument(Connection $redis, string $id): int|string
+    {
+        return Script::standardKeys($redis) ? strlen($id) : '='.$id;
+    }
+
     public function pushed($connection, $queue, JobPayload $payload)
     {
         // Resolve once per event. Long-running workers can switch tenants.
@@ -100,11 +108,13 @@ final class DashboardRepository extends RedisJobRepository
         if (! $this->keepTimestamps($connection, $payload, $config)) {
             $flags |= 2;
         }
-        $stored = Script::run($redis, <<<'LUA'
+        $stored = Script::runArgs($redis, <<<'LUA'
+local length = tonumber(ARGV[1])
+local id = length and string.sub(KEYS[1], #KEYS[1] - length + 1) or string.sub(ARGV[1], 2)
 local flags = tonumber(ARGV[9]) -- bit 0: receipts, bit 1: omit raw timestamps
 local status = redis.call('hexists', KEYS[1], 'status')
 if status == 1 and #KEYS > 3 then
-    for i = 4, #KEYS do redis.call('zrem', KEYS[i], ARGV[1]) end
+    for i = 4, #KEYS do redis.call('zrem', KEYS[i], id) end
     redis.call('hdel', KEYS[1], 'failed_at', 'exception', 'context', 'completed_at', 'reserved_at', 'delay')
 elseif status == 1 and flags % 2 == 1 then
     return 0
@@ -117,13 +127,13 @@ if flags >= 2 then
 else
     times = {'created_at', ARGV[2], 'updated_at', ARGV[2]}
 end
-redis.call('zadd', KEYS[2], -ARGV[2], ARGV[1])
-redis.call('zadd', KEYS[3], -ARGV[2], ARGV[1])
-redis.call('hset', KEYS[1], 'id', ARGV[1], 'connection', ARGV[3], 'queue', ARGV[4],
+redis.call('zadd', KEYS[2], -ARGV[2], id)
+redis.call('zadd', KEYS[3], -ARGV[2], id)
+redis.call('hset', KEYS[1], 'id', id, 'connection', ARGV[3], 'queue', ARGV[4],
     'name', ARGV[5], 'status', 'pending', 'payload', ARGV[6], 'iq_attempts', ARGV[7],
     'iq_pushed', ARGV[10], unpack(times))
 return redis.call('expireat', KEYS[1], ARGV[8])
-LUA, count($keys), ...array_merge($keys, [$payload->id(), $this->timestamp(),
+LUA, count($keys), array_merge($keys, [self::idArgument($redis, $keys[0]), $this->timestamp(),
             $connection, $queue, $payload->displayName(), $this->frame($connection, $payload),
             $payload->decoded['attempts'] ?? 0, $this->expires($this->pendingJobExpires),
             $flags, $payload->decoded['pushedAt'] ?? '']));
@@ -162,7 +172,7 @@ LUA, count($keys), ...array_merge($keys, [$payload->id(), $this->timestamp(),
                 (int) $this->keepTimestamps($connection, $payload));
         }
 
-        $missing = Script::run($this->connection(), <<<'LUA'
+        $missing = Script::runArgs($this->connection(), <<<'LUA'
 local missing = {}
 local restore = ARGV[3] == '1'
 for i = 1, restore and 1 or #KEYS do
@@ -211,7 +221,7 @@ for i = 1, restore and 1 or #KEYS do
     end
 end
 return missing
-LUA, count($keys), ...$keys, ...$args);
+LUA, count($keys), array_merge($keys, $args));
 
         foreach ($missing as $index) {
             $this->transition($connection, $queue, [$jobs[$index - 1]], $delay, true);
@@ -316,7 +326,8 @@ LUA, count($keys), ...$keys, ...$args);
         $keys = [$payload->id(), $index, 'pending_jobs'];
         // Pass the dispatch marker on every completion. Only failures need
         // exception fields. The full index name already travels as a Redis key.
-        $args = [$keys[0], $this->timestamp(), $payload->decoded['attempts'] ?? 0,
+        $redis = $this->connection();
+        $args = [self::idArgument($redis, $keys[0]), $this->timestamp(), $payload->decoded['attempts'] ?? 0,
             $this->expires($ttl), (int) ($index === 'monitored_jobs'), $payload->decoded['pushedAt'] ?? ''];
         if ($exception !== null) {
             array_push($keys, 'recent_failed_jobs', 'completed_jobs', 'silenced_jobs');
@@ -325,6 +336,8 @@ LUA, count($keys), ...$keys, ...$args);
         }
 
         $script = <<<'LUA'
+local length = tonumber(ARGV[1])
+local id = length and string.sub(KEYS[1], #KEYS[1] - length + 1) or string.sub(ARGV[1], 2)
 local fields = redis.call('hmget', KEYS[1], 'status', 'iq_attempts', 'iq_pushed', 'id')
 local status, previous, pushed = fields[1], tonumber(fields[2]) or -1, fields[3]
 if pushed and pushed ~= '' and ARGV[6] ~= '' and pushed ~= ARGV[6] then return 0 end
@@ -334,16 +347,16 @@ local failed = #KEYS > 3
 if previous < 0 or not fields[4] or redis.call('hexists', KEYS[1], 'payload') == 0 then
     local offset = failed and 9 or 7
     if not ARGV[offset] then return -1 end
-    redis.call('hset', KEYS[1], 'id', ARGV[1], 'connection', ARGV[offset], 'queue', ARGV[offset+1],
+    redis.call('hset', KEYS[1], 'id', id, 'connection', ARGV[offset], 'queue', ARGV[offset+1],
         'name', ARGV[offset+2], 'payload', ARGV[offset+3], 'iq_pushed', ARGV[6],
         unpack(ARGV[offset+4] == '1' and {'created_at', ARGV[2]} or {}))
 end
-redis.call('zadd', KEYS[2], -ARGV[2], ARGV[1])
-redis.call('zrem', KEYS[3], ARGV[1])
+redis.call('zadd', KEYS[2], -ARGV[2], id)
+redis.call('zrem', KEYS[3], id)
 if failed then
-    redis.call('zadd', KEYS[4], -ARGV[2], ARGV[1])
-    redis.call('zrem', KEYS[5], ARGV[1])
-    redis.call('zrem', KEYS[6], ARGV[1])
+    redis.call('zadd', KEYS[4], -ARGV[2], id)
+    redis.call('zrem', KEYS[5], id)
+    redis.call('zrem', KEYS[6], id)
     redis.call('hset', KEYS[1], 'status', 'failed', 'failed_at', ARGV[2],
         'exception', ARGV[7], 'context', ARGV[8], 'iq_attempts', ARGV[3])
 elseif status ~= 'completed' and fields[2] == ARGV[3] then
@@ -357,11 +370,11 @@ end
 redis.call('expireat', KEYS[1], ARGV[4])
 return 1
 LUA;
-        $result = Script::run($this->connection(), $script, count($keys), ...$keys, ...$args);
+        $result = Script::runArgs($redis, $script, count($keys), array_merge($keys, $args));
         if ($result === -1) {
             array_push($args, $connection, $queue, $payload->displayName(), $this->frame($connection, $payload),
                 (int) $this->keepTimestamps($connection, $payload));
-            $result = Script::run($this->connection(), $script, count($keys), ...$keys, ...$args);
+            $result = Script::runArgs($redis, $script, count($keys), array_merge($keys, $args));
         }
 
         return $result === 1;
@@ -471,7 +484,7 @@ LUA, 2, $payload->retryOf(), $payload->id(), $payload->id(), $failed ? 'failed' 
             if (is_numeric($job->iq_attempts)) {
                 $value['attempts'] = (int) $job->iq_attempts;
             }
-            $job->payload = json_encode($value, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+            $job->payload = EventJson::encode($value);
         }
 
         unset($job->iq_attempts);
