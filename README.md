@@ -21,7 +21,9 @@ The body stays in a Redis hash. Ready, delayed and reserved queues move IDs. Hor
 
 In the [original size and tag benchmarks](BENCHMARK.md), 64 KiB synthetic catalog jobs used **93.4% less Redis traffic** with Zstd and compact Horizon storage. Mixed data saved 74.6% and pseudorandom Base64 saved 57.5%. These figures include a full dashboard read per job. They exclude TLS, replication and network headers.
 
-Small jobs containing only a model ID can use **more Redis memory** because of the extra bookkeeping. Encrypted compression adds CPU work on dispatch, reservation and dashboard reads. See the [encrypted-job measurements](docs/EncryptedBenchmarks.md) and [cost of recovery options](docs/Overhead.md) before sizing workers and Redis.
+Small jobs containing only a model ID can use **more Redis memory** because of the extra bookkeeping. For large backlogs, [sparse attempt counters](docs/Counters.md) let Redis wait until the first reservation to allocate the counter. The setting is off by default. Upgrade readers and queue inspection tools first.
+
+Encrypted compression adds CPU work on dispatch, reservation and dashboard reads. See the [encrypted-job measurements](docs/EncryptedBenchmarks.md) and [cost of recovery options](docs/Overhead.md) before sizing workers and Redis.
 
 **Already encrypting jobs?** The optional [IQ3 format](docs/Encryption.md#pack-encrypted-commands) removes Base64 overhead from the command in Redis and compact Horizon history. With Zstd level 3 enabled in both runs, packing alone [reduced median traffic by 39.4%](docs/PackedBenchmarks.md). It also helps [without compressing plaintext](docs/PackOnly.md). PHP CPU increased slightly at the median. **Keep packing off until every reader supports IQ3.** Older workers can quarantine these jobs.
 

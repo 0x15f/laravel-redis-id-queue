@@ -17,7 +17,7 @@ Alert on a nonzero quarantine count, repeated decoder errors, rising queue wait 
 | --- | --- | --- |
 | Base key | List | Ready IDs in FIFO order |
 | `:bodies` | Hash | Internal ID to binary payload |
-| `:attempts` | Hash | Attempt count per ID |
+| `:attempts` | Hash | Attempt count per ID. With [sparse counters](docs/Counters.md), a missing field for a fresh job means zero. |
 | `:reserved` | Sorted set | IDs scored by reservation deadline |
 | `:leases` | Hash | Token assigned at reservation |
 | `:delayed` | Sorted set | IDs scored by next eligible time |
@@ -25,6 +25,8 @@ Alert on a nonzero quarantine count, repeated decoder errors, rising queue wait 
 | `:quarantine` | Hash | Unreadable bodies indexed by internal ID |
 
 An internal ID belongs to one dispatch. Treat it as an opaque string. A queue can contain both 32-character hexadecimal IDs and 22-character unpadded Base64URL IDs. Both encode 16 random bytes. It differs from the Laravel UUID shown in Horizon. The queue and the dashboard keep separate copies of a job with independent lifetimes.
+
+Use the list and sorted set counts above for depth. The attempts hash can be absent while a queue has work. Preserve the hash during maintenance. Losing it on jobs that have already run can reset retry accounting.
 
 ## When a worker stops
 

@@ -85,6 +85,15 @@ function rejectUnderPressure(Redis $admin, callable $action): void
 $base = 'idq:{pressure}';
 $store = new Store($redis, $base, true);
 $body = (new IdQueue\Codec)->encode(['catalog' => str_repeat("shirt\0", 12000)]);
+// The first reservation needs to allocate a counter in sparse mode.
+$sparse = new Store($redis, $base, false, true);
+$sparse->push('fresh', $body, 0, null);
+rejectUnderPressure($admin, fn () => $sparse->poll('rejected', 90, 0, 10, true));
+check(! $redis->exists("$base:attempts") && $sparse->counts() === [1, 0, 0]
+    && $sparse->inspect('pending') === [[$body, 0]], 'Rejected first reservation mutated the sparse job');
+check($sparse->reserve('recovered', 90) === ['fresh', $body, 0] && $sparse->ack('fresh', 'recovered'),
+    'Sparse job failed after restoring capacity');
+
 // Saturation must not trigger a second insertion with the inline body.
 $source = \IdQueue\PendingFrame::key($dashboard, 'copy-source');
 check(is_string($source), 'Expected a reusable Horizon key');

@@ -130,6 +130,7 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         'codec' => 'zstd',
         'retry_after' => 90,
         'mirror_bodies' => $driver === 'horizon-id',
+        'sparse_attempts' => $driver === 'horizon-id',
         'dashboard_receipts' => $driver === 'horizon-id',
         'queue' => 'default',
     ]]);
@@ -159,6 +160,7 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         $id = $queue->push($probe, '', $name);
         check($nodes[$port]->lLen($base) === 1, 'Ready key missing on expected primary');
         check($nodes[$port]->hLen($base.':bodies') === 1, 'Payload missing on expected primary');
+        check($nodes[$port]->hLen($base.':attempts') === (int) ($driver === 'redis-id'), 'Unexpected initial counter');
         if ($driver === 'horizon-id') {
             $node = $nodes[$port];
             $original = $node->hGetAll($base.':bodies');

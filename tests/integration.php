@@ -140,6 +140,39 @@ $app['events']->listen(JobProcessed::class, function (JobProcessed $event) use (
 $worker = app('queue.worker');
 $workerOptions = new WorkerOptions(sleep: 0, maxTries: 1);
 
+// A reader with the option disabled must still discover all sparse queues.
+config(['queue.connections.invalid-counter' => ['driver' => 'redis-id', 'sparse_attempts' => 'false']]);
+try {
+    $manager->connection('invalid-counter');
+    throw new LogicException('Accepted a non-boolean sparse_attempts value');
+} catch (InvalidArgumentException $error) {
+    check(str_contains($error->getMessage(), 'sparse_attempts'), 'Wrong validation error');
+}
+
+foreach (['redis-id', 'horizon-id'] as $driver) {
+    $options = ['driver' => $driver, 'queue' => 'sparse', 'connection' => 'default', 'codec' => 'zstd'];
+    config(["queue.connections.$driver-writer" => ['sparse_attempts' => true] + $options,
+        "queue.connections.$driver-reader" => $options]);
+    $writer = $manager->connection("$driver-writer");
+    $reader = $manager->connection("$driver-reader");
+    $ready = 'sparse:*{α}';
+    $later = 'sparse:[later]';
+    $a = $writer->push(new CompressionProbe('ready'), '', $ready);
+    $b = $writer->later(60, new CompressionProbe('later'), '', $later);
+    foreach ([$ready, $later] as $name) {
+        check(! $redis->exists($writer->getQueue($name).':attempts'), 'Fresh queue has counters');
+    }
+    check($reader->allPendingJobs()->sole()->uuid === $a && $reader->allDelayedJobs()->sole()->uuid === $b,
+        'Sparse queue missing from aggregate inspection');
+    $job = $reader->pop($ready);
+    check($job->attempts() === 1 && $reader->allReservedJobs()->sole()->uuid === $a, 'Sparse reservation lost');
+    $job->release(0);
+    $job = $writer->pop($ready);
+    check($job->attempts() === 2, 'Sparse retry lost its attempt');
+    $job->delete();
+    check($reader->clear($later) === 1 && $reader->totalSize() === 0, 'Sparse queues not drained');
+}
+
 foreach (['redis-id', 'horizon-id'] as $driver) {
     foreach (['none', 'zstd', 'lz4'] as $codec) {
         $name = "$driver-$codec";

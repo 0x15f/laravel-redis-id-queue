@@ -24,7 +24,8 @@ $manager = new QueueManager($app);
 $base = [
     'redis' => ['driver' => 'redis', 'queue' => '{orders}', 'connection' => 'jobs',
         'after_commit' => true, 'retry_after' => 180, 'block_for' => 5, 'migration_batch_size' => -1],
-    'second' => ['driver' => 'redis', 'codec' => 'lz4', 'compress_encrypted' => false, 'pack_encrypted' => false, 'lazy_events' => false, 'block_for' => 0],
+    'second' => ['driver' => 'redis', 'codec' => 'lz4', 'compress_encrypted' => false, 'pack_encrypted' => false,
+        'sparse_attempts' => false, 'lazy_events' => false, 'block_for' => 0],
     'external' => ['driver' => 'sqs'],
     'fallback' => ['driver' => 'failover', 'connections' => ['redis', 'external']],
 ];
@@ -43,7 +44,8 @@ function applyToQueues(array $changes, bool $horizon = true): Repository
 check(applyToQueues([])->get('queue.connections') === $base, 'Installation modified existing queues');
 foreach (['legacy' => 'read', 'id' => true, 'only' => true] as $mode => $dashboard) {
     foreach ([false, true] as $horizon) {
-        $config = applyToQueues(['mode' => $mode, 'compress_encrypted' => true, 'pack_encrypted' => true, 'lazy_events' => true], $horizon);
+        $config = applyToQueues(['mode' => $mode, 'compress_encrypted' => true, 'pack_encrypted' => true,
+            'sparse_attempts' => true, 'lazy_events' => true], $horizon);
         $first = $config->get('queue.connections.redis');
         $second = $config->get('queue.connections.second');
         check($first['driver'] === ($horizon ? 'horizon-id' : 'redis-id'), 'Driver mismatch');
@@ -52,6 +54,7 @@ foreach (['legacy' => 'read', 'id' => true, 'only' => true] as $mode => $dashboa
         check($first['codec'] === 'zstd' && $first['required_codecs'] === ['zstd'] &&
             $first['compress_encrypted'], 'Zstd defaults');
         check($first['lazy_events'] && ! $second['lazy_events'], 'Lazy events override');
+        check($first['sparse_attempts'] && ! $second['sparse_attempts'], 'Sparse attempts override');
         check($first['pack_encrypted'] && ! $second['pack_encrypted'], 'Packed command override');
         check($first['block_for'] === ($mode === 'only' ? 5 : null), 'Blocking policy');
         check($first['migration'] === ($mode === 'only' ? 'off' : $mode), 'Migration mode');
@@ -66,6 +69,7 @@ foreach (['legacy' => 'read', 'id' => true, 'only' => true] as $mode => $dashboa
 }
 $config = applyToQueues(['mode' => 'id', 'connections' => 'redis', 'dashboard' => 'read']);
 check($config->get('queue.connections.redis.lazy_events') === false, 'Lazy events must be opt-in');
+check($config->get('queue.connections.redis.sparse_attempts') === false, 'Sparse attempts must be opt-in');
 check($config->get('queue.connections.redis.pack_encrypted') === false, 'Packing must be opt-in');
 check($config->get('queue.connections.second') === $base['second'], 'Ignored connection filter');
 check($config->get('id-queue.dashboard') === 'read', 'Ignored explicit dashboard setting');

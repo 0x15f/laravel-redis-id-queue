@@ -21,6 +21,7 @@ final class Store
         private Connection $redis,
         private string $base,
         private bool $mirrorBodies = false,
+        private bool $sparseAttempts = false,
     ) {
     }
 
@@ -73,7 +74,9 @@ end
 if redis.call('hexists', KEYS[2], ARGV[1]) == 1 or redis.call('hexists', KEYS[5], ARGV[1]) == 1 then return 0 end
 if redis.call('hsetnx', KEYS[1], ARGV[1], body) == 0 then return 0 end
 if ARGV[5] == '1' then redis.call('hset', KEYS[5], ARGV[1], body) end
-redis.call('hset', KEYS[2], ARGV[1], ARGV[3])
+-- HINCRBY creates a missing counter on first reservation. Keep the
+-- HEXISTS collision and type check above even when omitting a zero.
+if ARGV[3] ~= '' then redis.call('hset', KEYS[2], ARGV[1], ARGV[3]) end
 if ARGV[4] == '' then
     redis.call('rpush', KEYS[3], ARGV[1])
     redis.call('rpush', KEYS[4], 1)
@@ -88,14 +91,15 @@ LUA;
         $keys = [$this->base.':bodies', $this->base.':attempts',
             $availableAt === null ? $this->base : $this->base.':delayed', $this->base.':notify',
             $this->base.':mirror'];
+        $initial = $this->sparseAttempts && $attempts === 0 ? '' : $attempts;
         $added = -1;
         if ($source !== null) {
             $added = PendingFrame::push($this->redis, self::PUSH, $keys, $source, [
-                $id, sha1($body), $attempts, (string) $availableAt, (int) $this->mirrorBodies, strlen($body),
+                $id, sha1($body), $initial, (string) $availableAt, (int) $this->mirrorBodies, strlen($body),
             ]);
         }
         if ($added === -1) {
-            array_push($keys, $id, $body, $attempts, (string) $availableAt, (int) $this->mirrorBodies);
+            array_push($keys, $id, $body, $initial, (string) $availableAt, (int) $this->mirrorBodies);
             $added = $this->run(self::PUSH, 5, ...$keys);
         }
 
@@ -119,9 +123,10 @@ local function migrate(delayed, now, limit, withBodies)
     local ahead = redis.call('llen', ready)
     redis.call('llen', notify)
     if #due[2] > 0 then redis.call('hlen', leases) end
+    local counted
     if withBodies then
         redis.call('hlen', bodies)
-        redis.call('hlen', attempts)
+        counted = redis.call('hlen', attempts) > 0
         redis.call('hlen', mirror)
     end
     -- Each source gets its own budget, so a delayed backlog cannot starve
@@ -145,7 +150,7 @@ local function migrate(delayed, now, limit, withBodies)
                         break
                     end
                     bytes = bytes + size
-                    moved[#moved + 1] = {body, tonumber(redis.call('hget', attempts, id)) or 0}
+                    moved[#moved + 1] = {body, counted and tonumber(redis.call('hget', attempts, id)) or 0}
                 end
             end
         end
@@ -442,7 +447,7 @@ LUA, 8, $this->base, $this->base.':delayed', $this->base.':reserved',
 local rows = {}
 for _, id in ipairs(redis.call(ARGV[1], KEYS[1], 0, -1)) do
     local body = redis.call('hget', KEYS[2], id) or redis.call('hget', KEYS[4], id)
-    rows[#rows + 1] = {body or '', tonumber(redis.call('hget', KEYS[3], id))}
+    rows[#rows + 1] = {body or '', tonumber(redis.call('hget', KEYS[3], id)) or 0}
 end
 return rows
 LUA, 4, $key, $this->base.':bodies', $this->base.':attempts', $this->base.':mirror', $command);

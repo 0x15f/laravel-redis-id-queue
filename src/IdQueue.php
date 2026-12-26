@@ -65,7 +65,8 @@ final class IdQueue extends RedisQueue
 
     private function resolvedStore(string $name): Store
     {
-        return new Store($this->getConnection(), Store::key($name), (bool) ($this->config['mirror_bodies'] ?? false));
+        return new Store($this->getConnection(), Store::key($name),
+            $this->config['mirror_bodies'] ?? false, $this->config['sparse_attempts'] ?? false);
     }
 
     /** Printable 128-bit identifiers. Older 32-character hex members remain opaque. */
@@ -540,8 +541,9 @@ final class IdQueue extends RedisQueue
         $native = $client instanceof \Redis || $client instanceof \RedisCluster;
         $prefix = $native ? (string) $client->getOption(\Redis::OPT_PREFIX) : (string) $client->getOptions()->prefix;
         $autoPrefix = $native && defined('Redis::SCAN_PREFIX') && $client->getOption(\Redis::OPT_SCAN) === \Redis::SCAN_PREFIX;
-        // The attempts hash still identifies a queue during body repair.
-        $match = ($autoPrefix ? '' : addcslashes($prefix, '\\*?[]')).($legacy ? 'queues:*' : 'idq:*:attempts');
+        // A queue can have only never-reserved jobs and no attempt counters.
+        // Match the actual work indexes, even while a body is being repaired.
+        $match = ($autoPrefix ? '' : addcslashes($prefix, '\\*?[]')).($legacy ? 'queues:*' : 'idq:{*}*');
 
         // Laravel advances PhpRedis Cluster cursors across primaries. Predis
         // routes SCAN to a single node, so walk its primary clients directly.
@@ -566,7 +568,7 @@ final class IdQueue extends RedisQueue
                             $name = $wrapped[1];
                         }
                         $names[$name] = true;
-                    } elseif (! $legacy && preg_match('/^idq:\{([^{}]+)\}:attempts$/D', $key, $m)) {
+                    } elseif (! $legacy && preg_match('/^idq:\{([^{}]+)\}(?::(?:delayed|reserved|attempts))?$/D', $key, $m)) {
                         $names[rawurldecode($m[1])] = true;
                     }
                 }

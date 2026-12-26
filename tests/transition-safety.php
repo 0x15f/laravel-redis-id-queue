@@ -69,6 +69,21 @@ foreach ($client === 'predis' ? [true, false] : [true] as $exceptions) {
             }
         }
 
+        // Skipping an initial zero must not bypass the duplicate ID or
+        // key type checks, even when the original body is gone.
+        $sparse = new Store($redis, $base, false, true);
+        $breakKey(':attempts', fn () => $sparse->push('orphan', 'new', 0, null));
+        $redis->hset("$base:attempts", 'orphan', 4);
+        try {
+            $sparse->push('orphan', 'new', 0, null);
+            throw new LogicException('Sparse push reused an orphan attempt count');
+        } catch (RuntimeException $error) {
+            verify(str_contains($error->getMessage(), 'unique queue ID'), $error->getMessage());
+        }
+        verify($redis->hget("$base:attempts", 'orphan') === '4' && ! $redis->exists("$base:bodies")
+            && ! $redis->exists("$base:notify") && $sparse->counts() === [0, 0, 0], 'Partial sparse push');
+        $redis->hdel("$base:attempts", 'orphan');
+
         $plain = new Store($redis, $base);
         $plain->push('no-mirror', 'ready', 0, null);
         $breakKey(':attempts', fn () => $plain->poll('bad', 100, 0, 10, false));

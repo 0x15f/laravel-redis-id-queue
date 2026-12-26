@@ -42,7 +42,9 @@ def prepare(source, path, expected):
     shutil.copy(bench.HERE / 'replication.php', script.parent)
     php = script.read_text()
     php = php.replace('$port !== 16419', '$port !== 16436')
-    php = php.replace("'compress_encrypted' => true,", "'compress_encrypted' => true, 'pack_encrypted' => getenv('BENCH_PACK') === '1',")
+    php = php.replace("'compress_encrypted' => true,", "'compress_encrypted' => true, "
+                      "'pack_encrypted' => getenv('BENCH_PACK') === '1', "
+                      "'sparse_attempts' => getenv('BENCH_SPARSE') === '1',")
     # Check both process IDs and replication topology before the harness clears any data.
     i = php.index("if (! $client->rawCommand('SCRIPT'")
     php = php[:i] + "require __DIR__.'/replication.php';\n$links = new ReplicationMeter($client);\n" + php[i:]
@@ -53,6 +55,9 @@ def prepare(source, path, expected):
     """ + php[i:]
     script.write_text(php[:php.index('$meter = new RedisMeter(')] + """$links->start();
 $enqueue = $links->measure(fn () => $push($n));
+if ($redis->hlen($key.':attempts') !== (getenv('BENCH_SPARSE') === '1' ? 0 : $n)) {
+    throw new RuntimeException('Unexpected initial attempt counts');
+}
 $drain = $links->measure(fn () => $drainJobs($n));
 $verify($n);
 $dashboard = $links->measure($readDashboard);
@@ -76,8 +81,10 @@ def run(args):
         copies[PACKED] = copies[next(reversed(REFERENCES))]
         for kind, size, encrypted, repeat, version in plan():
             script, digest = copies[version]
-            env.update(BENCH_PACK=str(int(version == PACKED)), BENCH_ENCRYPTED=str(int(encrypted)))
-            cmd = ['taskset', '-c', str(args.cpu), 'php', '-d', 'memory_limit=512M', '-d', 'opcache.enable_cli=0',
+            env.update(BENCH_PACK=str(int(version == PACKED)), BENCH_ENCRYPTED=str(int(encrypted)),
+                       BENCH_SPARSE=str(int(version in ('sparse', 'sparse-IQ3'))))
+            pin = [] if args.cpu is None else ['taskset', '-c', str(args.cpu)]
+            cmd = [*pin, 'php', '-d', 'memory_limit=512M', '-d', 'opcache.enable_cli=0',
                    '-d', f'auto_prepend_file={root}/vendor/autoload.php', script, root, '16436', 'zstd',
                    kind, str(size), str(JOBS), str(repeat)]
             output = subprocess.check_output(cmd, text=True, env=env)
@@ -138,9 +145,17 @@ if __name__ == '__main__':
     parser.add_argument('--current', type=Path)
     parser.add_argument('--primary-id')
     parser.add_argument('--replica-id')
-    parser.add_argument('--cpu', type=int, default=2)
-    parser.add_argument('--candidate-sha256', help='Compare this fingerprint against v0.3.0 and 497c9e1')
+    affinity = parser.add_mutually_exclusive_group()
+    affinity.add_argument('--cpu', type=int, default=2)
+    affinity.add_argument('--unpinned', dest='cpu', action='store_const', const=None)
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument('--candidate-sha256', help='Compare this fingerprint against v0.3.0 and 497c9e1')
+    comparison.add_argument('--counters', action='store_true', help='Compare sparse attempts with v0.3.0 and c5ff423')
     args = parser.parse_args()
+    if args.counters:
+        from counters import SOURCES
+        REFERENCES = {'v0.3.0': SOURCES['v0.3.0'], 'c5ff423': SOURCES['c5ff423'], 'sparse': SOURCES['dense']}
+        PACKED = 'sparse-IQ3'
     if args.candidate_sha256 is not None:
         if len(args.candidate_sha256) != 64 or any(c not in '0123456789abcdef' for c in args.candidate_sha256):
             parser.error('Expected a lowercase SHA-256 fingerprint')

@@ -74,6 +74,36 @@ foreach ($client === 'predis' ? [true, false] : [true] as $exceptions) {
         verify($plain->ack('legacy-copy', 'm', "header\n", 60) && ! $redis->exists("$base:mirror")
             && $redis->hget("$base:receipts", 'legacy-copy') === "header\nkeep until ack", 'Lost mirror on rollout');
 
+        // An untouched queue can have no attempts hash at all. Readers with
+        // the producer option off must still see and reserve every job.
+        $sparse = new Store($redis, $base, false, true);
+        $sparse->push('fresh', 'new', 0, 10);
+        verify(! $redis->exists("$base:attempts") && $plain->inspect('delayed') === [['new', 0]],
+            'Fresh delayed job did not use implicit zero');
+        verify($plain->migrate(10, 10) === [['new', 0]] && $plain->inspect('pending') === [['new', 0]]
+            && ! $redis->exists("$base:attempts"), 'Migration changed implicit zero');
+        verify($plain->reserve('decoder', 30) === ['fresh', 'new', 0] && $sparse->inspect('reserved') === [['new', 1]],
+            'First reservation did not initialize attempts');
+        verify($sparse->defer('fresh', 'decoder', 20) && $plain->migrate(20, 10) === [['new', 0]],
+            'Deferral consumed an attempt');
+        verify($sparse->reserve('expired', 30) === ['fresh', 'new', 0] && $plain->migrate(30, 10) === [['new', 1]],
+            'Expiry lost the first attempt');
+        verify($plain->reserve('owner', 50) === ['fresh', 'new', 1] && ! $sparse->ack('fresh', 'expired')
+            && $plain->release('fresh', 'owner', 40), 'Stale lease changed the retry');
+
+        $plain->push('dense', 'old', 0, null);
+        $sparse->push('sparse', 'implicit', 0, null);
+        $sparse->push('import', 'counted', 3, 41);
+        verify($redis->hget("$base:attempts", 'dense') === '0' && ! $redis->hexists("$base:attempts", 'sparse')
+            && $redis->hget("$base:attempts", 'import') === '3', 'Wrong stored counts in mixed queue');
+        verify($sparse->inspect('pending') === [['old', 0], ['implicit', 0]]
+            && $sparse->migrate(41, 10) === [['new', 2], ['counted', 3]], 'Mixed counts changed during rollout');
+        foreach (['dense' => 0, 'sparse' => 0, 'fresh' => 2, 'import' => 3] as $id => $prior) {
+            [$member, , $attempts] = $plain->reserve('reader', 60);
+            verify($member === $id && $attempts === $prior && $sparse->ack($id, 'reader'), 'Wrong mixed reservation');
+        }
+        verify(! $redis->exists("$base:attempts") && $plain->counts() === [0, 0, 0], 'Mixed queue leaked state');
+
         $store->push('first', 'first due', 0, 30);
         $store->push('second', 'second due', 0, 30);
         $redis->set($base.':notify', 'not a list');

@@ -12,6 +12,7 @@ return [
     'lazy_events' => env('ID_QUEUE_LAZY_EVENTS', false),
     'reuse_pending' => env('ID_QUEUE_REUSE_PENDING', false),
     'mirror_bodies' => env('ID_QUEUE_MIRROR_BODIES', false),
+    'sparse_attempts' => env('ID_QUEUE_SPARSE_ATTEMPTS', false),
     'dashboard_receipts' => env('ID_QUEUE_DASHBOARD_RECEIPTS', false),
 
     // Auto selects dual readers before compact writes. Manual drivers default to stock Horizon.
