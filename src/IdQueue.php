@@ -53,6 +53,7 @@ final class IdQueue extends RedisQueue
     private bool $horizon;
     private bool $lazyEvents;
     private bool $lazyDispatch = false;
+    private bool $migrationWindow = false;
     private bool $inlinePush = false;
 
     /** @internal */
@@ -74,6 +75,7 @@ final class IdQueue extends RedisQueue
         $this->configureMigration($config);
         $this->horizon = $config['driver'] === 'horizon-id';
         $this->lazyEvents = PHP_VERSION_ID >= 80400 && ($config['lazy_events'] ?? false);
+        $this->migrationWindow = $this->horizon && ($config['migration_window'] ?? false);
         $this->lazyDispatch = ! $this->writeLegacy && ($config['lazy_dispatch'] ?? false) && DispatchEvents::supported();
         $this->codec = Codec::forConnection($config);
 
@@ -456,17 +458,26 @@ final class IdQueue extends RedisQueue
     {
         $name = $this->name($queue);
         $store = $this->resolvedStore($name);
+        $window = $this->migrationWindow ? MigrationWindow::take($this->codec, $name, $this->getConnection()) : null;
+        $expected = $window?->next();
         $now = $this->currentTime();
         $token = self::identifier();
         $item = $store->poll(
             $token, $now + $this->retryAfter, $now, max(1, $this->migrationBatchSize), $this->horizon,
-            optimizeMigration: true
+            optimizeMigration: true, migrated: $expected
         );
         if (isset($item['migrated'])) {
             $first = $item['first'] ?? null;
+            if ($this->migrationWindow && $first !== null) {
+                $window = isset($item['migrated'][1])
+                    ? MigrationWindow::capture($name, $this->getConnection(), $item['migrated']) : null;
+                $expected = $first;
+            } elseif ($window) {
+                $window->append($item['migrated']);
+            }
             $reuse = $this->publishMigration($name, $item['migrated'], $first !== null);
             unset($item);
-            $item = $store->reserve($token, $this->currentTime() + $this->retryAfter, $first);
+            $item = $store->reserve($token, $this->currentTime() + $this->retryAfter, $first ?? $expected);
             // Another worker may have won the first reservation. Discard
             // the snapshot before blocking or decoding a different frame.
             if ($item === null || $item[1] !== $first) {
@@ -474,6 +485,10 @@ final class IdQueue extends RedisQueue
             }
             unset($first);
         }
+        if (isset($window) && ($item[1] ?? null) === $expected) {
+            $window->keep($this->codec);
+        }
+        unset($window, $expected);
 
         $block = $index === 0 && ! $this->secondaryQueueHadJob;
         if ($index === 0) {

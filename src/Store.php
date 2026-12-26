@@ -214,7 +214,8 @@ local result
 if body then
     -- A migration listener may have reserved the first job, replaced its
     -- body or changed the order. Redis always chooses the ID and attempts.
-    if ARGV[4] and not KEYS[9] and #body == tonumber(ARGV[4]) and redis.sha1hex(body) == ARGV[5] then
+    local hint = KEYS[9] and 7 or 4
+    if ARGV[hint] and #body == tonumber(ARGV[hint]) and redis.sha1hex(body) == ARGV[hint+1] then
         body = 0
     end
     local attempts = redis.call('hincrby', KEYS[3], id, 1)
@@ -260,7 +261,8 @@ LUA
      *
      * @return array{string, string, int}|array{migrated: list<array{string, int}>, first?: string}|null
      */
-    public function poll(string $token, int $deadline, int $now, int $limit, bool $withBodies, bool $optimizeMigration = false): ?array
+    public function poll(string $token, int $deadline, int $now, int $limit, bool $withBodies,
+        bool $optimizeMigration = false, ?string $migrated = null): ?array
     {
         if ($limit < 1) {
             throw new InvalidArgumentException('Migration batch size must be positive.');
@@ -269,14 +271,19 @@ LUA
         // 0 reports the migration alone, 1 includes Horizon bodies,
         // 2 continues straight to the reservation. Bit 2 suppresses wake-ups.
         $mode = ($withBodies ? 1 : ($optimizeMigration ? 2 : 0)) | ($this->notify ? 0 : 4);
+        $hint = $migrated !== null && self::canReuse($migrated) ? [strlen($migrated), sha1($migrated)] : [];
         $item = $this->run(self::POLL, 9, $this->base, $this->base.':bodies', $this->base.':attempts',
             $this->base.':reserved', $this->base.':leases', $this->base.':notify',
             $this->base.':mirror', $this->base.':quarantine', $this->base.':delayed',
-            $token, $deadline, (int) $this->mirrorBodies, $now, $limit, $mode);
+            $token, $deadline, (int) $this->mirrorBodies, $now, $limit, $mode, ...$hint);
 
         // IDs are bulk strings, even for a numeric ID. A migration
         // returns an integer flag indicating whether the ready list was empty.
         if (! is_int($item[0] ?? null)) {
+            if (($item[1] ?? null) === 0 && $hint) {
+                $item[1] = $migrated;
+            }
+
             return $this->reservation($item);
         }
 

@@ -14,6 +14,8 @@ return [
     'lazy_events' => env('ID_QUEUE_LAZY_EVENTS', false),
     // Defer the Laravel JobQueueing and JobQueued payload on PHP 8.4+.
     'lazy_dispatch' => env('ID_QUEUE_LAZY_DISPATCH', false),
+    // Keep up to 1 MiB of encoded delayed jobs for subsequent Horizon polls.
+    'migration_window' => env('ID_QUEUE_MIGRATION_WINDOW', false),
     'reuse_pending' => env('ID_QUEUE_REUSE_PENDING', false),
     // Send one frame for eligible immediate Horizon and queue writes.
     'inline_push' => env('ID_QUEUE_INLINE_PUSH', false),

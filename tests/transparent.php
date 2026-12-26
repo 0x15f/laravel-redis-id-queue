@@ -279,6 +279,7 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         ['pack_encrypted' => 'false'],
         ['lazy_events' => 'false'],
         ['lazy_dispatch' => 'false'],
+        ['migration_window' => 'false'],
         ['compress_encrypted' => 'false'],
         ['exclude_encrypted' => [EncryptedImport::class => true]],
     ] as $bad) {

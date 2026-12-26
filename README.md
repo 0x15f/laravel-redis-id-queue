@@ -37,6 +37,8 @@ Encrypted compression adds CPU work on dispatch, reservation and dashboard reads
 
 **Long-lived producers** can [send the job body once](docs/InlinePush.md) when the queue and compact Horizon history share a standalone Redis database. Redis still stores two copies. The first push on each Horizon client needs an extra write, so measure short requests separately. Leave this off for dynamic database routing.
 
+**Batches of delayed jobs** can [reuse frames already sent to Horizon](docs/MigrationWindow.md). In a single-worker test this cut median worker traffic by 29% and raised peak worker heap by 17%. Leave it off when jobs run slowly or many workers compete for the same queue.
+
 See [dispatch event encoding](docs/DispatchJson.md), [PHP attributes and magic getters](docs/Attributes.md), [dispatch costs](docs/DispatchCost.md) and [successful jobs and replication](docs/Success.md) for other workloads. The [migration benchmarks](docs/Reservations.md), [compression thresholds](docs/Thresholds.md) and [validation report](docs/Validation.md) cover delayed jobs, small payloads and failover.
 
 ## Requirements
@@ -105,6 +107,7 @@ Publish the optional config file with `php artisan vendor:publish --tag=id-queue
 | `ID_QUEUE_COMPRESS_ENCRYPTED` | `false` | Compress existing encrypted commands inside Laravel encryption |
 | `ID_QUEUE_LAZY_EVENTS` | `false` | [Defer raw Horizon event JSON](docs/Worker.md) for commands of 16 KiB or more on PHP 8.4+ |
 | `ID_QUEUE_LAZY_DISPATCH` | `false` | [Defer Laravel dispatch JSON](docs/LazyDispatch.md) for eligible commands of 16 KiB or more on PHP 8.4+. Array casts can omit the unread payload |
+| `ID_QUEUE_MIGRATION_WINDOW` | `false` | [Reuse up to 1 MiB of delayed job frames](docs/MigrationWindow.md) across consecutive Horizon reservations. Costs worker memory and checksum CPU |
 | `ID_QUEUE_COMPACT_METADATA` | `false` | Omit repeated field names in recognized queue and Horizon payloads. Requires [IQ4 readers](docs/Metadata.md#rollout) |
 | `ID_QUEUE_PACK_ENCRYPTED` | `false` | Store eligible encrypted commands as binary in IQ3. Requires [compatible readers](docs/Encryption.md#pack-encrypted-commands) everywhere |
 | `ID_QUEUE_DASHBOARD` | `auto` | Follow the rollout or explicitly select `read`, `true` or `false` |

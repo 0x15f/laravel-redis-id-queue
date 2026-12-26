@@ -344,6 +344,33 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
     }
 }
 
+// A window never decides which member to take. Each queue still uses
+// the existing hash slot and can recover an encrypted body from its mirror.
+config(['queue.connections.window' => [
+    'driver' => 'horizon-id', 'connection' => 'jobs', 'queue' => 'window',
+    'mirror_bodies' => true, 'compress_encrypted' => true, 'pack_encrypted' => true,
+    'migration_window' => true, 'migration_batch_size' => 2,
+]]);
+$window = app('queue')->connection('window');
+foreach ($targets as [$name]) {
+    $ids = [];
+    for ($i = 0; $i < 4; $i++) {
+        $ids[$window->later(0, $probe, '', $name)] = true;
+    }
+    $key = $window->getQueue($name);
+    for ($i = 0; $i < 4; $i++) {
+        if ($i === 2) {
+            $redis->hdel($key.':bodies', $redis->lindex($key, 0));
+        }
+        $job = $window->pop($name);
+        check($job && isset($ids[$job->getJobId()]) && $job->attempts() === 1, 'Window reservation mismatch');
+        unset($ids[$job->getJobId()]);
+        $job->fire();
+        check($job->acknowledged && ! isset($watch->timers[$job->getJobId()]), 'Window completion missing');
+    }
+    check(! $ids && ! $window->size($name) && ! $redis->hlen($key.':mirror'), 'Window leaked cluster entries');
+}
+
 echo "Redis Cluster ($client), three primaries, $checks checks passed".PHP_EOL;
 
 require __DIR__."/batches.php";

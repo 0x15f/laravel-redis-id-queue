@@ -77,6 +77,7 @@ final class Rollout
             ]));
             $entry['lazy_events'] ??= $options['lazy_events'] ?? false;
             $entry['lazy_dispatch'] ??= $options['lazy_dispatch'] ?? false;
+            $entry['migration_window'] ??= $options['migration_window'] ?? false;
             $entry['sparse_attempts'] ??= $options['sparse_attempts'] ?? false;
             $entry['notify'] ??= $options['notify'] ?? true;
             $entry['pack_encrypted'] ??= $options['pack_encrypted'] ?? false;
