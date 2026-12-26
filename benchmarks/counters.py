@@ -66,6 +66,13 @@ COMPLETION = {
 }
 COMPLETION['previous-both'] = COMPLETION['previous']
 COMPLETION['current-both'] = COMPLETION['current']
+METRICS = {
+    'v0.3.0': SOURCES['v0.3.0'],
+    'previous': COMPLETION['current'],
+    'current': '7262da1c114cbea404f3ea66cd834d4042754e23dc399cebbc4d154bb236a576',
+}
+METRICS['previous-both'] = METRICS['previous']
+METRICS['current-both'] = METRICS['current']
 TAGLESS_CASE = ('catalog', 4096, 85, False)
 HISTORY_CASES = [
     ('catalog', 256, 150, False),
@@ -91,7 +98,8 @@ def plan(args):
     if args.attribute_retest or args.completion_retest:
         for repeat, order in enumerate(orders, 1):
             for version in order:
-                yield 'predis', 'catalog', 4096, 400, True, repeat, version, False
+                size = 256 if args.metrics_small_retest else 4096
+                yield 'predis', 'catalog', size, 400, True, repeat, version, False
         return
     for client in ('phpredis', 'predis'):
         for kind, size, count, monitored in cases:
@@ -114,7 +122,7 @@ def prepare(source, target, version, sources):
             if php.count(hook) != 1:
                 raise ValueError('Expected one queue configuration')
             php = php.replace(hook, hook + " 'notify' => getenv('BENCH_QUIET') !== '1',")
-        if sources in (METADATA, DISPATCH, ATTRIBUTES, COMPLETION):
+        if sources in (METADATA, DISPATCH, ATTRIBUTES, COMPLETION, METRICS):
             # Count the frame versions during the existing untimed replay.
             changes = {
                 "'compress_encrypted' => true,": """'compress_encrypted' => true,
@@ -127,7 +135,7 @@ def prepare(source, target, version, sources):
     $frame_bytes += strlen($bytes);""",
                 "'compressed_sample', 'enqueue'": "'compressed_sample', 'frames', 'frame_bytes', 'enqueue'",
             }
-            if sources in (DISPATCH, ATTRIBUTES, COMPLETION):
+            if sources in (DISPATCH, ATTRIBUTES, COMPLETION, METRICS):
                 changes.update({
                     '$frames = [];': '$frames = $iq4_modes = [];',
                     '$frame_bytes += strlen($bytes);': """$frame_bytes += strlen($bytes);
@@ -137,7 +145,7 @@ def prepare(source, target, version, sources):
     }""",
                     "'frames', 'frame_bytes'": "'frames', 'frame_bytes', 'iq4_modes'",
                 })
-            if sources in (ATTRIBUTES, COMPLETION):
+            if sources in (ATTRIBUTES, COMPLETION, METRICS):
                 job = r'class CompressionBenchJob implements \Illuminate\Contracts\Queue\ShouldQueue'
                 changes.update({
                     job: r"""#[\Illuminate\Queue\Attributes\Tries(4)]
@@ -168,7 +176,7 @@ def prepare(source, target, version, sources):
             }
             $index++;""",
                 })
-            if sources is COMPLETION:
+            if sources in (COMPLETION, METRICS):
                 # A job can carry a tag while Horizon monitors nothing. Distinguish
                 # these jobs from the tagless case, even when both indexes are empty.
                 changes.update({
@@ -198,6 +206,37 @@ if ($members !== $expectedMembers) {
     throw new RuntimeException('Incorrect Horizon monitored_jobs membership');
 }""",
                     "'attributes', 'enqueue'": "'attributes', 'tagged', 'monitored_jobs', 'enqueue'",
+                })
+            if sources is METRICS:
+                # Both IQ4 and default writers use the same driver snapshot.
+                # Check actual script calls so a listener fallback cannot look like a win.
+                changes.update({
+                    r'$app->register(\IdQueue\ServiceProvider::class);': r"""config(['id-queue.inline_metrics' => getenv('BENCH_INLINE') === '1']);
+    $app->register(\IdQueue\ServiceProvider::class);""",
+                    '$drain = measure($meter, fn () => $drainJobs($n));': r"""$scriptCounts = static function () use ($client): array {
+    $info = $client->rawCommand('INFO', 'commandstats');
+    if (! is_string($info) || ! preg_match_all('/^cmdstat_(evalsha|eval):calls=(\d+),/m', $info, $rows)) {
+        throw new RuntimeException('Missing Redis script counters');
+    }
+    $calls = array_combine($rows[1], $rows[2]);
+
+    return [(int) ($calls['evalsha'] ?? 0), (int) ($calls['eval'] ?? 0)];
+};
+[$beforeSha, $beforeEval] = $scriptCounts();
+$drain = measure($meter, fn () => $drainJobs($n));
+[$afterSha, $afterEval] = $scriptCounts();
+$drain_evalsha = $afterSha - $beforeSha;
+$drain_eval = $afterEval - $beforeEval;""",
+                    '$members = app': r"""$inline_metrics = app(\Laravel\Horizon\Listeners\MarkJobAsComplete::class) instanceof \IdQueue\InlineHorizonCompletion;
+$metrics = app(\Laravel\Horizon\Contracts\MetricsRepository::class);
+$queue_throughput = $metrics->throughputForQueue('default');
+$job_throughput = $metrics->throughputForJob($jobClass);
+if ($metrics->measuredQueues() !== ['default'] || $metrics->measuredJobs() !== [$jobClass]) {
+    throw new RuntimeException('Missing Horizon metric indexes');
+}
+$members = app""",
+                    "'monitored_jobs', 'enqueue'": """'monitored_jobs', 'inline_metrics', 'queue_throughput',
+    'job_throughput', 'drain_evalsha', 'drain_eval', 'enqueue'""",
                 })
             for marker, replacement in changes.items():
                 if php.count(marker) != 1:
@@ -256,6 +295,23 @@ def check_completion(args, row):
             or ('bench:horizon:monitored_jobs' in retained) != monitored
             or ('bench:horizon:bench:catalog' in retained) != monitored):
         raise ValueError(f"Unexpected {row['version']} tags or monitored_jobs index")
+    if args.metrics:
+        n = row['n']
+        inline = row['version'] in ('current', 'current-both')
+        job = 'EncryptedBenchJob' if row['encrypted'] else 'CompressionBenchJob'
+        keys = ('measured_jobs', 'measured_queues', 'queue:default', 'job:' + job)
+        if (row['inline_metrics'] is not inline or row['queue_throughput'] != n or row['job_throughput'] != n
+                or any('bench:horizon:' + key not in retained for key in keys)):
+            raise ValueError(f"Unexpected {row['version']} Horizon metrics")
+        # Draining one ordinary job uses poll, reserve history, ACK and completion.
+        # Separate metrics add a fifth request. v0.3.0 also migrates separately
+        # and runs a separate remember for monitored jobs. Its Predis uses EVAL.
+        baseline = row['version'] == 'v0.3.0'
+        count = (6 + int(monitored) if baseline else 4 if inline else 5) * n
+        expected = (0, count) if baseline and row['transport'] == 'predis' else (count, 0)
+        actual = row['drain_evalsha'], row['drain_eval']
+        if actual != expected:
+            raise ValueError(f"Unexpected {row['version']} (EVALSHA, EVAL) calls: {actual}, expected {expected}")
 
 
 def run(args):
@@ -289,6 +345,8 @@ def run(args):
                        BENCH_TAGS=str(int(monitored)), BENCH_QUIET=str(int(version == 'quiet')))
             if args.completion:
                 env['BENCH_JOB_TAGGED'] = str(int(is_tagged(args, kind, size, count, monitored)))
+            if args.metrics:
+                env['BENCH_INLINE'] = str(int(version in ('current', 'current-both')))
             if args.metadata or args.dispatch_cost:
                 both = version in ('both', 'previous-both', 'current-both')
                 env.update(BENCH_COMPACT=str(int(both or version == 'compact')),
@@ -299,7 +357,10 @@ def run(args):
             result = subprocess.run(cmd, env=env, text=True, capture_output=True)
             if result.returncode:
                 raise RuntimeError(result.stdout + result.stderr)
-            row = json.loads(result.stdout)
+            try:
+                row = json.loads(result.stdout)
+            except json.JSONDecodeError as error:
+                raise RuntimeError(f'{version} {client} {size} repeat {repeat}: {result.stdout[:1200]}') from error
             row.update(version=version, source_sha256=digest,
                        memory=[json.loads(line) for line in result.stderr.splitlines()])
             if args.metadata or args.dispatch_cost:
@@ -379,6 +440,10 @@ def summarize(args):
                 data.update(tagged=int(row['tagged']), monitored_jobs=row['monitored_jobs'],
                             drain_s=metrics['drain_s'], drain_php_us=drain['php_cpu_us']/n,
                             drain_redis_us=drain['redis']['cpu_us']/n, drain_operations=drain['redis']['commands']/n)
+            if args.metrics:
+                data.update(inline_metrics=int(row['inline_metrics']), queue_throughput=row['queue_throughput'],
+                            job_throughput=row['job_throughput'], drain_evalsha=row['drain_evalsha']/n,
+                            drain_eval=row['drain_eval']/n)
             if args.delivery or args.notifications or args.metadata or args.dispatch_cost:
                 data.update({k: metrics[k] for k in ('enqueue_B', 'drain_B', 'read_B', 'read_php_us', 'read_extra_B')})
             data.update(queued_B=queued[2]/n, attempts_B=attempts/n, retained_B=retained[2]/n,
@@ -421,7 +486,16 @@ if __name__ == '__main__':
     mode.add_argument('--completion', action='store_true', help='Compare Horizon tag handling with v0.3.0 and c7cb000')
     mode.add_argument('--completion-retest', action='store_true', help='Repeat the tagged unmonitored encrypted Predis case')
     mode.add_argument('--completion-tagless-retest', action='store_true', help='Repeat the encrypted Predis case without job tags')
+    mode.add_argument('--metrics', action='store_true', help='Compare inline metrics with v0.3.0 and a6a2c0f')
+    mode.add_argument('--metrics-retest', action='store_true', help='Repeat inline metrics on tagless encrypted Predis jobs')
+    mode.add_argument('--metrics-tagged-retest', action='store_true', help='Repeat inline metrics on tagged encrypted Predis jobs')
+    mode.add_argument('--metrics-small-retest', action='store_true', help='Repeat the tagged encrypted 256 B Predis case')
     args = parser.parse_args()
+    if args.metrics_retest or args.metrics_tagged_retest or args.metrics_small_retest:
+        args.metrics = args.completion_retest = True
+        args.completion_tagless_retest = args.metrics_retest
+    if args.metrics:
+        args.completion = True
     if args.completion_tagless_retest:
         args.completion_retest = True
     if args.completion_retest:
@@ -435,7 +509,8 @@ if __name__ == '__main__':
     if args.tag_retest:
         args.history = True
         HISTORY_CASES = [('catalog', 4096, 375, True)]
-    args.sources = (COMPLETION if args.completion else ATTRIBUTES if args.attributes else DISPATCH if args.dispatch_cost
+    args.sources = (METRICS if args.metrics else COMPLETION if args.completion else ATTRIBUTES if args.attributes
+                    else DISPATCH if args.dispatch_cost
                     else METADATA if args.metadata else NOTIFICATIONS if args.notifications else DELIVERY if args.delivery
                     else HISTORY if args.history else SOURCES)
     if args.horizon:

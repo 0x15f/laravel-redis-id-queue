@@ -96,23 +96,42 @@ final class ServiceProvider extends Provider
         if (! in_array(config('id-queue.dashboard'), [false, true, 'read'], true)) {
             throw new InvalidArgumentException('ID_QUEUE_DASHBOARD must be false, read or true.');
         }
+        if (! is_bool(config('id-queue.inline_metrics', false))) {
+            throw new InvalidArgumentException('ID_QUEUE_INLINE_METRICS must be true or false.');
+        }
 
         if (class_exists(\Laravel\Horizon\Repositories\RedisJobRepository::class)) {
             $this->app->bind(\Laravel\Horizon\Listeners\MarshalFailedEvent::class, HorizonFailure::class);
         }
         if (config('id-queue.dashboard') && class_exists(\Laravel\Horizon\Repositories\RedisJobRepository::class)) {
             if (config('id-queue.dashboard') === true) {
+                $metrics = \Laravel\Horizon\Listeners\UpdateJobMetrics::class;
+                $useMetrics = ! $this->app->bound($metrics)
+                    && ! method_exists(\Laravel\Horizon\Repositories\RedisMetricsRepository::class, 'incrementQueueAndJob');
+                if ($useMetrics) {
+                    $this->app->bind($metrics, HorizonMetrics::class);
+                }
+
                 // Only replace the listener whose completion contract we know.
                 $listener = \Laravel\Horizon\Listeners\MarkJobAsComplete::class;
                 if (! $this->app->bound($listener) && class_exists($listener)) {
                     $file = (new \ReflectionClass($listener))->getFileName();
                     if ($file && is_readable($file)
                         && hash_file('sha256', $file) === 'ea19483f7e4bd01a25d47d616bd09b0abac3fe85ca2902f54d20694c4d28d5d0') {
-                        $this->app->bind($listener, HorizonCompletion::class);
+                        if ($useMetrics && config('id-queue.inline_metrics') === true) {
+                            // A later provider may replace the listener with a custom factory.
+                            // Do not resolve it early or consume its event in that case.
+                            $binding = $this->app->getBindings()[$metrics]['concrete'];
+                            $this->app->bind($listener, static function ($app) use ($metrics, $binding) {
+                                $owned = ($app->getBindings()[$metrics]['concrete'] ?? null) === $binding
+                                    && ! $app->isShared($metrics);
+
+                                return $app->make($owned ? InlineHorizonCompletion::class : HorizonCompletion::class);
+                            });
+                        } else {
+                            $this->app->bind($listener, HorizonCompletion::class);
+                        }
                     }
-                }
-                if (! method_exists(\Laravel\Horizon\Repositories\RedisMetricsRepository::class, 'incrementQueueAndJob')) {
-                    $this->app->bind(\Laravel\Horizon\Listeners\UpdateJobMetrics::class, HorizonMetrics::class);
                 }
                 $this->app->extend(\Laravel\Horizon\Contracts\TagRepository::class, function ($tags) {
                     return $tags::class === \Laravel\Horizon\Repositories\RedisTagRepository::class

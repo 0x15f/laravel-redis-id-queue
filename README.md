@@ -33,6 +33,8 @@ Encrypted compression adds CPU work on dispatch, reservation and dashboard reads
 
 **Horizon tags** can add a Redis round trip even when the monitoring set is empty. With compact history on Horizon 5.52.0, the driver checks monitoring inside the completion script for ordinary tagged jobs. Changes to monitored tags take effect while a job is running. The [completion benchmarks](docs/Completion.md) separate monitored jobs, unmonitored tagged jobs and jobs without tags.
 
+**Short jobs** can save a Redis round trip by [writing metrics with completion](docs/InlineMetrics.md), including jobs without tags. This samples the job timer before the dashboard write. Leave it off if your alerts or worker scaling depend on the existing runtime measurements.
+
 See [PHP attributes and magic getters](docs/Attributes.md), [dispatch costs](docs/DispatchCost.md) and [successful jobs and replication](docs/Success.md) for other workloads. The [migration benchmarks](docs/Reservations.md), [compression thresholds](docs/Thresholds.md) and [validation report](docs/Validation.md) cover delayed jobs, small payloads and failover.
 
 ## Requirements
@@ -104,6 +106,7 @@ Publish the optional config file with `php artisan vendor:publish --tag=id-queue
 | `ID_QUEUE_PACK_ENCRYPTED` | `false` | Store eligible encrypted commands as binary in IQ3. Requires [compatible readers](docs/Encryption.md#pack-encrypted-commands) everywhere |
 | `ID_QUEUE_DASHBOARD` | `auto` | Follow the rollout or explicitly select `read`, `true` or `false` |
 | `ID_QUEUE_DASHBOARD_TIMESTAMPS` | `true` | Keep raw `created_at` and `updated_at` fields on compact history. [Check readers before disabling them](docs/History.md) |
+| `ID_QUEUE_INLINE_METRICS` | `false` | [Write job and queue metrics with completion](docs/InlineMetrics.md) for eligible Horizon jobs. Changes when runtime is sampled |
 | `ID_QUEUE_MIRROR_BODIES` | `false` | [Keep a second body hash](docs/Storage.md) for automatic repair |
 | `ID_QUEUE_SPARSE_ATTEMPTS` | `false` | [Allocate attempt counters on first reservation](docs/Counters.md) for new jobs |
 | `ID_QUEUE_NOTIFY` | `true` | Send Redis wake-ups. [Disable only when every worker polls](docs/Notifications.md) with `block_for=null` |

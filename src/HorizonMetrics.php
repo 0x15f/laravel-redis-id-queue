@@ -6,6 +6,8 @@ use Laravel\Horizon\Events\JobDeleted;
 use Laravel\Horizon\Listeners\UpdateJobMetrics;
 use Laravel\Horizon\LuaScripts;
 use Laravel\Horizon\Repositories\RedisMetricsRepository;
+use Laravel\Horizon\Stopwatch;
+use WeakMap;
 
 /** Update both counters in one round trip with Horizon's weighted average. */
 final class HorizonMetrics extends UpdateJobMetrics
@@ -17,7 +19,7 @@ final class HorizonMetrics extends UpdateJobMetrics
     // Treat a missing throughput as zero in the atomic script. This avoids
     // two HSETNX calls per completion. Keep SADD even for existing counters
     // so a cleared index is rebuilt independently of the two hashes.
-    private const UPDATE = <<<'LUA'
+    public const UPDATE = <<<'LUA'
 local elapsed = tonumber(ARGV[1])
 local function update(key, index)
     local hash = redis.call('hmget', key, 'throughput', 'runtime')
@@ -35,12 +37,48 @@ update(KEYS[3], KEYS[4])
 return 1
 LUA;
 
-    public function handle(JobDeleted $event)
+    /** @var WeakMap<JobDeleted, true>|null */
+    private static ?WeakMap $recorded = null;
+
+    private static function compatible(): bool
     {
         static $compatible;
-        $compatible ??= is_callable([LuaScripts::class, 'updateMetrics'])
+
+        return $compatible ??= is_callable([LuaScripts::class, 'updateMetrics'])
             && hash('sha256', LuaScripts::updateMetrics()) === self::UPSTREAM;
-        if (! $compatible || ! $event->job instanceof Job || $this->metrics::class !== RedisMetricsRepository::class) {
+    }
+
+    /** @internal */
+    public function canCombine(DashboardRepository $jobs): bool
+    {
+        return self::compatible() && $this->watch::class === Stopwatch::class
+            && $this->metrics::class === RedisMetricsRepository::class && $this->metrics->redis === $jobs->redis;
+    }
+
+    /** @internal */
+    public function sample(JobDeleted $event): array
+    {
+        return ['queue:'.$event->job->getQueue(), 'job:'.$event->payload->displayName(),
+            str_replace(',', '.', (string) ($this->watch->check($event->payload->id()) ?: 0))];
+    }
+
+    /** @internal Suppress only the next listener for this exact event. */
+    public function recorded(JobDeleted $event): void
+    {
+        self::$recorded ??= new WeakMap;
+        self::$recorded[$event] = true;
+    }
+
+    public function handle(JobDeleted $event)
+    {
+        if (isset(self::$recorded[$event])) {
+            unset(self::$recorded[$event]);
+            $this->watch->forget($event->payload->id());
+
+            return;
+        }
+
+        if (! self::compatible() || ! $event->job instanceof Job || $this->metrics::class !== RedisMetricsRepository::class) {
             return parent::handle($event);
         }
 

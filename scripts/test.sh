@@ -41,6 +41,7 @@ php -d disable_functions=lz4_compress_raw,lz4_uncompress_raw tests/missing-codec
 for client in phpredis predis; do
     REDIS_CLIENT="$client" php tests/integration.php "$horizon"
     REDIS_CLIENT="$client" php tests/dashboard.php "$horizon"
+    REDIS_CLIENT="$client" php tests/timers.php "$horizon" --inline
     for test in events rollout migration encrypted transparent history pending-frame timers deduplication recovery receipts store-performance transition-safety stale-failure; do
         REDIS_CLIENT="$client" php "tests/$test.php" "$horizon"
     done

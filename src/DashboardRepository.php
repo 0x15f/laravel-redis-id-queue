@@ -300,8 +300,10 @@ LUA, count($keys), array_merge($keys, $args));
     /**
      * @internal Return false before writing if the normal listener must handle it.
      * Only bounded string tags have the same membership rules in PHP and Redis.
+     *
+     * @param  array{string, string, string}|null  $metrics  Queue key, job key and elapsed milliseconds.
      */
-    public function completeWithTags(DashboardPayload $payload, HorizonTags $repository): bool
+    public function completeWithTags(DashboardPayload $payload, HorizonTags $repository, ?array $metrics = null): bool
     {
         $connection = $payload->connectionName;
         if (! $connection || ! $this->enabled($connection)) {
@@ -310,7 +312,7 @@ LUA, count($keys), array_merge($keys, $args));
 
         $tags = $payload->tags();
         $index = $payload->isSilenced() ? 'silenced_jobs' : 'completed_jobs';
-        if ($tags === []) {
+        if ($tags === [] && $metrics === null) {
             $this->finish($connection, $payload->queueName, $payload, $index, $this->completedJobExpires);
 
             return true;
@@ -321,9 +323,10 @@ LUA, count($keys), array_merge($keys, $args));
             return false;
         }
 
+        $lookup = $tags === [] ? null : ($repository->tryEmptySet() ? [] : $tags);
         try {
             return $this->finish($connection, $payload->queueName, $payload, $index, $this->completedJobExpires,
-                tags: $repository->tryEmptySet() ? [] : $tags);
+                tags: $lookup, metrics: $metrics);
         } catch (\RuntimeException|\Predis\Response\ServerException $error) {
             // A Redis ACL selector can allow separate operations but reject
             // EVAL's expanded key list before running any Lua. Never retry
@@ -363,7 +366,7 @@ LUA, count($keys), array_merge($keys, $args));
      * needed and recheck the attempt in the same script as the index writes.
      */
     private function finish($connection, $queue, JobPayload $payload, string $index, int $ttl, $exception = null,
-        ?array $tags = null): bool
+        ?array $tags = null, ?array $metrics = null): bool
     {
         $keys = [$payload->id(), $index, 'pending_jobs'];
         // Pass the dispatch marker on every completion. Only failures need
@@ -445,6 +448,25 @@ end
 redis.call('expireat', KEYS[1], monitored and ARGV[7] or ARGV[4])
 return 1
 LUA;
+        if ($metrics !== null) {
+            // Keep all keys explicit for Cluster. Only a successful completion
+            // may increment metrics. A missing record (-1) needs the normal
+            // listener to restore the payload and sample the timer separately.
+            static $combined;
+            $combined ??= "local function finish(KEYS, ARGV)\n".$script."\nend\n".<<<'LUA'
+local n = #KEYS - 4
+local result = finish({unpack(KEYS, 1, n)}, {unpack(ARGV, 1, #ARGV - 1)})
+-- Only a missing record needs translating. Preserve error replies after writes.
+if result == -1 then return 0 end
+if result ~= 1 then return result end
+local KEYS = {unpack(KEYS, n + 1)}
+local ARGV = {ARGV[#ARGV]}
+LUA
+                ."\n".HorizonMetrics::UPDATE;
+            $script = $combined;
+            array_push($keys, $metrics[0], 'measured_queues', $metrics[1], 'measured_jobs');
+            $args[] = $metrics[2];
+        }
         $result = Script::runArgs($redis, $script, count($keys), array_merge($keys, $args));
         if ($result === -1) {
             array_push($args, $connection, $queue, $payload->displayName(), $this->frame($connection, $payload),

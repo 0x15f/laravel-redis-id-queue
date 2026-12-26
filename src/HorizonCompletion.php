@@ -6,7 +6,7 @@ use Laravel\Horizon\Events\JobDeleted;
 use Laravel\Horizon\Listeners\MarkJobAsComplete;
 
 /** Combine the two Horizon indexes only for the package's own successful jobs. */
-final class HorizonCompletion extends MarkJobAsComplete
+class HorizonCompletion extends MarkJobAsComplete
 {
     public function handle(JobDeleted $event)
     {
@@ -16,10 +16,15 @@ final class HorizonCompletion extends MarkJobAsComplete
             && $this->jobs->redis === $this->tags->redis
             && $event->connectionName === $payload->connectionName && $event->queue === $payload->queueName
             && ! $event->job->hasFailed() && ! $payload->isRetry()
-            && $this->jobs->completeWithTags($payload, $this->tags)) {
+            && $this->complete($event)) {
             return;
         }
 
         return parent::handle($event);
+    }
+
+    protected function complete(JobDeleted $event): bool
+    {
+        return $this->jobs->completeWithTags($event->payload, $this->tags);
     }
 }

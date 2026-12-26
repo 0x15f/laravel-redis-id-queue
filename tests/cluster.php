@@ -9,8 +9,10 @@ use IdQueue\Store;
 use Illuminate\Contracts\Queue\ShouldBeEncrypted;
 use Laravel\Horizon\Contracts\JobRepository;
 use Laravel\Horizon\Contracts\MetricsRepository;
+use Laravel\Horizon\Contracts\TagRepository;
 use Laravel\Horizon\Horizon;
 use Laravel\Horizon\Http\Controllers\JobsController;
+use Laravel\Horizon\Stopwatch;
 
 use function Orchestra\Testbench\container;
 
@@ -87,6 +89,7 @@ config([
     ],
     'horizon.use' => 'jobs',
     'id-queue.dashboard' => true,
+    'id-queue.inline_metrics' => in_array('--inline', $argv, true),
     'id-queue.reuse_pending' => true,
 ]);
 Horizon::use('jobs');
@@ -97,6 +100,9 @@ $dashboard = app('redis')->connection('horizon');
 check($redis->isCluster() && $dashboard->isCluster(), 'Standalone fallback detected');
 check(\IdQueue\PendingFrame::key($dashboard, 'probe') === null, 'Cannot copy from a clustered dashboard');
 $jobs = app(JobRepository::class);
+$metrics = app(MetricsRepository::class);
+$watch = app(Stopwatch::class);
+$completed = 0;
 check($jobs instanceof DashboardRepository, 'Missing compact repository');
 $dashboardPrefix = config('horizon.prefix');
 check(str_contains($dashboardPrefix, '{'.$prefix.':horizon:}'), 'Missing Horizon slot tag');
@@ -182,6 +188,10 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         }
         $first->release(0);
         check($queue->delayedSize($name) === 1, 'Release failed');
+        if ($driver === 'horizon-id') {
+            check(! isset($watch->timers[$id]) && $metrics->throughputForQueue($name) === 0
+                && $metrics->throughputForJob(ClusterProbe::class) === $completed, 'Release changed metrics or retained timer');
+        }
         $second = $queue->pop($name);
         check($second->uuid() === $id && $second->attempts() === 2, 'Migration failed');
         if ($driver === 'horizon-id') {
@@ -197,7 +207,11 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
             check($jobs->getJobs([$id])->sole()->status === 'completed', 'Missing completion');
             $show = app(JobsController::class)->show($id);
             check($show['payload']->data->command === serialize($probe), 'Dashboard JSON changed');
-            check(app(MetricsRepository::class)->throughputForQueue($name) === 1, 'Incorrect Horizon metrics');
+            $completed++;
+            check(! isset($watch->timers[$id]) && $metrics->throughputForQueue($name) === 1
+                && $metrics->throughputForJob(ClusterProbe::class) === $completed, 'Incorrect Horizon metrics or timer');
+            check(in_array($name, $metrics->measuredQueues(), true)
+                && in_array(ClusterProbe::class, $metrics->measuredJobs(), true), 'Missing cluster metric index');
 
             // Stop after queue acknowledgement to simulate an interrupted dashboard write.
             $lostId = $queue->push($probe, '', $name);
@@ -218,6 +232,8 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
             check($node->hLen($base.':receipts') === 0 && $node->zCard($base.':receipt-due') === 0,
                 'Failed job leaked dashboard receipts');
             check($failed?->status === 'failed', 'Missing failed job');
+            check(! isset($watch->timers[$failedId]) && $metrics->throughputForQueue($name) === 1
+                && $metrics->throughputForJob(ClusterProbe::class) === $completed, 'Receipt replay or failure changed metrics');
             check(json_decode($failed->payload, true, flags: JSON_THROW_ON_ERROR)['data']['command'] === serialize($probe),
                 'Failed job JSON changed');
         }
@@ -244,6 +260,11 @@ final class ClusterEncryptedProbe implements ShouldBeEncrypted
 
     public function __construct(public string $items) {}
 
+    public function tags(): array
+    {
+        return ['cluster:encrypted'];
+    }
+
     public function handle(): void
     {
         self::$delivered[] = $this->items;
@@ -255,6 +276,8 @@ for ($i = 0; $i < 1024; $i++) {
     $items .= "cluster-product-$i\0".($i * 673 % 9989)."\n";
 }
 $probe = new ClusterEncryptedProbe($items);
+app(TagRepository::class)->monitor('cluster:encrypted');
+$encryptedCompletions = 0;
 foreach (['redis-id', 'horizon-id'] as $driver) {
     $horizon = $driver === 'horizon-id';
     $name = "packed-$driver";
@@ -306,6 +329,11 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         check(! $redis->hlen($base.':mirror'), 'Encrypted mirror not cleared');
         if ($horizon) {
             $show = app(JobsController::class)->show($id);
+            $encryptedCompletions++;
+            check(is_numeric($dashboard->zscore('monitored_jobs', $id)), 'Missing monitored cluster completion');
+            check(! isset($watch->timers[$id]) && $metrics->throughputForQueue($name) === $encryptedCompletions
+                && $metrics->throughputForJob(ClusterEncryptedProbe::class) === $encryptedCompletions,
+                'Monitored encrypted job metrics missing or duplicated');
             check($show['status'] === 'completed' &&
                 app('encrypter')->decrypt($show['payload']->data->command) === serialize($probe),
                 'Horizon did not recover encrypted job details');

@@ -18,6 +18,8 @@ return [
     'notify' => env('ID_QUEUE_NOTIFY', true),
     'dashboard_receipts' => env('ID_QUEUE_DASHBOARD_RECEIPTS', false),
     'dashboard_timestamps' => env('ID_QUEUE_DASHBOARD_TIMESTAMPS', true),
+    // Sample successful jobs before the completion write and send metrics with it.
+    'inline_metrics' => env('ID_QUEUE_INLINE_METRICS', false),
 
     // Auto selects dual readers before compact writes. Manual drivers default to stock Horizon.
     'dashboard' => env('ID_QUEUE_DASHBOARD', 'auto'),

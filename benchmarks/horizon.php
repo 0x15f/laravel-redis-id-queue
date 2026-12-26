@@ -221,8 +221,8 @@ for ($i = 0; $i < $n; $i++) {
         }
         continue;
     }
-    if (! is_string($id) || $id === '' || json_validate($id)) {
-        throw new RuntimeException('Expected a job ID rather than JSON on the ready list');
+    if (! is_string($id) || ! preg_match('/\A(?:[0-9a-f]{32}|[A-Za-z0-9_-]{21}[AQgw])\z/', $id)) {
+        throw new RuntimeException('Expected a 128-bit hex or unpadded base64url ID on the ready list');
     }
     $bytes = $redis->hget($key.':bodies', $id);
     if (! is_string($bytes) || $bytes === '') {
