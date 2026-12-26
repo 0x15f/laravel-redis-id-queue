@@ -29,6 +29,7 @@ php tests/codec.php
 php tests/codec-performance.php "$horizon"
 php tests/packed.php "$horizon"
 php tests/metadata.php "$horizon"
+php tests/defaults.php "$horizon"
 php tests/attributes.php "$horizon"
 php tests/required-codecs.php
 php -n tests/required-codecs.php missing
@@ -53,10 +54,14 @@ for client in phpredis predis; do
         REDIS_CLIENT="$client" php "tests/$test.php" "$horizon"
     done
     REDIS_CLIENT="$client" php tests/transparent.php "$horizon" --packed
+    REDIS_CLIENT="$client" php tests/transparent.php "$horizon" --defaults
+    REDIS_CLIENT="$client" php tests/transparent.php "$horizon" --defaults --packed
     REDIS_CLIENT="$client" php tests/stale-failure.php "$horizon" compact
 done
 php tests/operations.php "$horizon"
 php -d disable_functions=lz4_uncompress_raw tests/defer.php "$horizon"
 php -d disable_functions=lz4_uncompress_raw tests/defer.php "$horizon" --packed
+php -d disable_functions=lz4_uncompress_raw tests/defer.php "$horizon" --defaults
+php -d disable_functions=lz4_uncompress_raw tests/defer.php "$horizon" --defaults --packed
 REDIS_PORT=16384 php tests/concurrency.php "$horizon"
 REDIS_PORT=16384 php tests/concurrency.php "$horizon" --polling

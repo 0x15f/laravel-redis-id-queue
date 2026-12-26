@@ -2,6 +2,8 @@
 
 Run the commands from the repository root in one Bash session. The [recorded results](BENCHMARK.md) can be rebuilt offline with Python 3.10+ and its standard library. A fresh run also needs PHP, Testbench and isolated Redis instances.
 
+The [IQ5 benchmark](docs/Defaults.md#reproduce) compares frame size, Redis key memory, traffic, throughput and CPU with IQ4 and v0.3.0. The [codec tests](tests/defaults.php) check exact Laravel 12 and 13 layouts, fallbacks and expanded size limits. The standalone suite also exercises encrypted jobs and recovery with IQ5 enabled.
+
 The [combined acknowledgement benchmark](docs/InlineAck.md#reproduce) measures warmed worker requests with inline and separate metrics. The [tag membership tests](docs/PushMembership.md#reproduce) measure matching and unrelated watch lists, including the 16-tag limit, and verify tag indexes before drain and after completion. The earlier [empty-set comparison](docs/PushTags.md#reproduce) includes fresh Horizon connections.
 
 The [command encoding comparison](docs/CommandEncoding.md#reproduce) measures PHP heap and CPU for packing and event JSON, then measures complete jobs with Horizon enabled.

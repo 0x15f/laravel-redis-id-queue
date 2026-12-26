@@ -10,6 +10,8 @@ return [
     'pack_encrypted' => env('ID_QUEUE_PACK_ENCRYPTED', false),
     // Upgrade all queue and Horizon readers before writing IQ4 frames.
     'compact_metadata' => env('ID_QUEUE_COMPACT_METADATA', false),
+    // Enable only after every reader reports support for IQ5.
+    'compact_defaults' => env('ID_QUEUE_COMPACT_DEFAULTS', false),
     'exclude_encrypted' => [],
     'lazy_events' => env('ID_QUEUE_LAZY_EVENTS', false),
     // Keep large migration payloads encoded for Horizon's stock listener on PHP 8.4+.

@@ -18,6 +18,7 @@ final class Codec
     private const ENCRYPTED = "IQ\x02";
     private const PACKED = "IQ\x03";
     private const POSITIONAL = "IQ\x04";
+    private const DEFAULTS = "IQ\x05";
     private const HEADER = 12;
     private const CODECS = ['none', 'zstd', 'lz4'];
     private const LIMIT = 32 * 1024 * 1024;
@@ -32,6 +33,7 @@ final class Codec
         private readonly array $excludeEncrypted = [],
         private readonly bool $packEncrypted = false,
         private readonly bool $compactMetadata = false,
+        private readonly bool $compactDefaults = false,
     ) {
         if (! in_array($codec, self::CODECS, true) || $threshold < 0) {
             throw new InvalidArgumentException('Invalid queue codec or threshold.');
@@ -54,12 +56,16 @@ final class Codec
         if (! is_bool($metadata)) {
             throw new InvalidArgumentException('compact_metadata must be a boolean.');
         }
+        $defaults = $config['compact_defaults'] ?? false;
+        if (! is_bool($defaults)) {
+            throw new InvalidArgumentException('compact_defaults must be a boolean.');
+        }
         $exclude = $config['exclude_encrypted'] ?? [];
         if (! is_array($exclude) || ! array_is_list($exclude) || count(array_filter($exclude, 'is_string')) !== count($exclude)) {
             throw new InvalidArgumentException('exclude_encrypted must be a list of job classes.');
         }
 
-        return new self($config['codec'] ?? 'zstd', $config['threshold'] ?? 1024, $encrypted, $exclude, $pack, $metadata);
+        return new self($config['codec'] ?? 'zstd', $config['threshold'] ?? 1024, $encrypted, $exclude, $pack, $metadata, $defaults);
     }
 
     /**
@@ -95,7 +101,8 @@ final class Codec
     public function encode(#[\SensitiveParameter] array $payload): string
     {
         self::validate($payload);
-        $layout = $this->compactMetadata ? Metadata::layout($payload) : null;
+        $layout = $this->compactMetadata || $this->compactDefaults
+            ? Metadata::layout($payload, $this->compactDefaults, $this->compactMetadata) : null;
         if ($layout !== null && self::hasReferences($payload)) {
             $layout = null;
         }
@@ -125,7 +132,7 @@ final class Codec
             }
         }
 
-        $raw = $layout === null ? serialize($payload) : Metadata::encode($payload);
+        $raw = $layout === null ? serialize($payload) : Metadata::encode($payload, $layout);
         $size = strlen($raw) + ($layout === null ? 0 : Metadata::overhead($layout));
         self::checkSize($size);
 
@@ -191,8 +198,8 @@ final class Codec
     private static function positional(int $flags, string $codec, int $size,
         #[\SensitiveParameter] string $raw, #[\SensitiveParameter] ?string $packed = null): string
     {
-        $prefix = self::POSITIONAL.$codec.pack('N', $size);
-        $mode = chr($flags);
+        $prefix = ($flags & Metadata::DEFAULTS ? self::DEFAULTS : self::POSITIONAL).$codec.pack('N', $size);
+        $mode = chr($flags & 255);
 
         return $prefix.self::checksum($prefix.$mode, $raw).$mode.($packed ?? $raw);
     }
@@ -234,7 +241,7 @@ final class Codec
             }
         }
 
-        $body = $layout === null ? serialize($payload) : Metadata::encode($payload);
+        $body = $layout === null ? serialize($payload) : Metadata::encode($payload, $layout);
         $fullSize = strlen($body) + ($layout === null ? 0 : Metadata::overhead($layout));
         if ((self::HEADER + $fullSize) * 100 > $size * 95) {
             return null;
@@ -259,7 +266,7 @@ final class Codec
         }
 
         $payload['data']['command'] = $command;
-        $body = $layout === null ? serialize($payload) : Metadata::encode($payload);
+        $body = $layout === null ? serialize($payload) : Metadata::encode($payload, $layout);
         $fullSize = strlen($body) + ($layout === null ? 0 : Metadata::overhead($layout));
         if ((self::HEADER + $fullSize) * 100 > $storedSize * 95) {
             return null;
@@ -317,7 +324,8 @@ final class Codec
     {
         if (strlen($body) <= self::HEADER ||
             (! str_starts_with($body, self::MAGIC) && ! str_starts_with($body, self::ENCRYPTED)
-                && ! str_starts_with($body, self::PACKED) && ! str_starts_with($body, self::POSITIONAL))) {
+                && ! str_starts_with($body, self::PACKED) && ! str_starts_with($body, self::POSITIONAL)
+                && ! str_starts_with($body, self::DEFAULTS))) {
             throw new UnexpectedValueException('Invalid queue frame or version.');
         }
 
@@ -427,14 +435,14 @@ final class Codec
         $offset = self::HEADER;
         $overhead = 0;
         $version = ord($bytes[2]);
-        if ($version === 4) {
+        if ($version === 4 || $version === 5) {
             $flags = ord($bytes[$offset++]);
+            $layout = ($flags & ~3) | ($version === 5 ? Metadata::DEFAULTS : 0);
             $version = $flags & 3;
-            $layout = $flags & ~3;
             $overhead = Metadata::overhead($layout);
             if ($version === 0 || ($version === 2 && $codec === 'none')
                 || $size <= $overhead || strlen($bytes) <= $offset || strlen($bytes) - $offset > $size - $overhead) {
-                throw new UnexpectedValueException('Invalid IQ4 frame.');
+                throw new UnexpectedValueException('Invalid positional frame.');
             }
         }
         $body = substr($bytes, $offset);

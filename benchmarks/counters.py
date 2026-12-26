@@ -372,7 +372,9 @@ foreach (['created_at', 'updated_at'] as $field) {
 
 
 def check_frames(row, dispatch_cost=False, attributes=False):
-    if row['version'] in ('compact', 'both', 'previous-both', 'current-both'):
+    if row['version'] == 'current-defaults':
+        version = 5
+    elif row['version'] in ('compact', 'both', 'previous-both', 'current-both'):
         version = 4
     elif row['encrypted'] and row['version'] == 'packed':
         version = 3
@@ -384,9 +386,10 @@ def check_frames(row, dispatch_cost=False, attributes=False):
         raise ValueError(f"Unexpected {row['version']} frames, expected IQ{version}, got {row['frames']}")
     if dispatch_cost:
         # Horizon layout (4) plus packed ciphertext (3) or a plain command (1).
-        modes = {('7' if row['encrypted'] else '5'): row['n']} if version == 4 else []
-        if row['iq4_modes'] != modes:
-            raise ValueError(f"Unexpected {row['version']} IQ4 mode counts: {row['iq4_modes']}")
+        modes = {('7' if row['encrypted'] else '5'): row['n']} if version in (4, 5) else []
+        field = 'iq5_modes' if version == 5 else 'iq4_modes'
+        if row[field] != modes:
+            raise ValueError(f"Unexpected {row['version']} {field} counts: {row[field]}")
     if attributes and row.get('attributes') != {'[4,12,2]': row['n']}:
         raise ValueError(f"Unexpected {row['version']} job settings: {row.get('attributes')}")
 

@@ -115,7 +115,7 @@ $lazy = method_exists($queue, 'usesLazyDispatch') && $queue->usesLazyDispatch();
 
 
 def validate(row, expected, *, fingerprints=SOURCES, previous_delayed=False, packed_metadata=False,
-             extra_scripts=0, inline_metrics=None):
+             extra_scripts=0, inline_metrics=None, compact_defaults=False):
     case, repeat, version = expected
     client, delayed, tags, kind, size, encrypted = case
     baseline, tuned = version == 'v0.3.0', version == 'tuned'
@@ -134,7 +134,8 @@ def validate(row, expected, *, fingerprints=SOURCES, previous_delayed=False, pac
             or row['compressed'] != (0 if size == 256 else N)
             or (row['enqueue_evalsha'], row['enqueue_eval']) != scripts):
         raise ValueError(f'Unexpected sample {expected}: { {k:v for k,v in row.items() if type(v) in (int,bool,str)} }')
-    counters.check_frames(dict(row, version='current-both' if tuned or packed_metadata else version), True, True)
+    variant = 'current-defaults' if compact_defaults else ('current-both' if tuned or packed_metadata else version)
+    counters.check_frames(dict(row, version=variant), True, True)
     before, queued, retained = row['memory']
     index = counters.KEY + (':delayed' if delayed else '')
     if ([before[0], queued[0], retained[0]] != ['before', 'queued', 'retained']

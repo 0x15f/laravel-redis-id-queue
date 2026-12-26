@@ -18,8 +18,9 @@ function verify(bool $pass, string $message): void
 }
 
 $metadata = ($argv[5] ?? null) === '--metadata';
-verify(count($argv) === ($metadata ? 6 : 5) && getenv('REDIS_PORT') === '16382',
-    'Pass Horizon, driver root, random prefix, phase and optional --metadata');
+$defaults = ($argv[5] ?? null) === '--defaults';
+verify(count($argv) === ($metadata || $defaults ? 6 : 5) && getenv('REDIS_PORT') === '16382',
+    'Pass Horizon, driver root, random prefix, phase and optional --metadata or --defaults');
 [, $horizon, $package, $prefix, $phase] = $argv;
 $src = realpath($package.'/src');
 verify($src && preg_match('/^[a-f0-9]{32}$/D', $prefix) && chdir($horizon), 'Invalid fixture');
@@ -62,7 +63,8 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         'driver' => $driver, 'queue' => $driver, 'codec' => 'zstd', 'compress_encrypted' => true,
         'sparse_attempts' => $phase === 'sparse', 'connection' => 'default',
         'notify' => $phase === 'dense' || $phase === 'drain',
-        'compact_metadata' => $metadata, 'pack_encrypted' => $metadata,
+        'compact_metadata' => $metadata, 'pack_encrypted' => $metadata || $defaults,
+        'compact_defaults' => $defaults,
         'lazy_migrations' => true,
     ]]);
     $queue = app('queue')->connection($driver);
@@ -77,12 +79,13 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         // Two due jobs while the immediate job is still at the head let
         // a new worker exercise lazy migrations on an older producer's data.
         $queue->later(0, new CounterProbe($body));
-        if ($metadata) {
+        if ($metadata || $defaults) {
             $bodies = $redis->hvals("$base:bodies");
             verify(count($bodies) === 3, 'Missing queue bodies');
             foreach ($bodies as $frame) {
-                verify(substr($frame, 0, 4) === "IQ\x04\x01" && ord($frame[12]) === ($driver === 'horizon-id' ? 7 : 3),
-                    'Expected packed IQ4 Zstd body');
+                $mode = ($driver === 'horizon-id' ? 7 : 3) + (str_starts_with(app()->version(), '12.') ? 8 : 0);
+                verify(substr($frame, 0, 4) === 'IQ'.chr($defaults ? 5 : 4)."\x01" && ord($frame[12]) === $mode,
+                    'Expected a packed positional Zstd body');
             }
         }
         verify((int) $redis->hlen("$base:attempts") === ($phase === 'dense' ? 3 : 0), 'Initial counters');

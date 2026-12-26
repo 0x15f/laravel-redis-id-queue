@@ -84,6 +84,7 @@ final class Rollout
             $entry['idle_probe'] ??= $options['idle_probe'] ?? false;
             $entry['pack_encrypted'] ??= $options['pack_encrypted'] ?? false;
             $entry['compact_metadata'] ??= $options['compact_metadata'] ?? false;
+            $entry['compact_defaults'] ??= $options['compact_defaults'] ?? false;
             // No new completion receipts when returning to JSON. Replay outstanding entries first.
             $entry['dashboard_receipts'] = $driver === 'horizon-id' && $dashboard === true
                 && ($entry['dashboard_receipts'] ?? $options['dashboard_receipts']);

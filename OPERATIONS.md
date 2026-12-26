@@ -30,7 +30,7 @@ Use the list and sorted set counts above for depth. The attempts hash can be abs
 
 ## Changing the stored format
 
-For [IQ4 metadata](docs/Metadata.md#rollout), first verify that every reader reports version 4 in `readable_frame_versions`. Older workers can quarantine IQ4 jobs. Turning the writer off leaves queued jobs, mirrors, receipts, quarantined bodies and Horizon history in their original formats. Keep compatible readers and decoders deployed until those entries are gone.
+Run `php artisan id-queue:check <connection>` on every reader build. Check `readable_frame_versions` for version 4 before enabling [IQ4 metadata](docs/Metadata.md#rollout) and version 5 before enabling [IQ5 defaults](docs/Defaults.md#rollout). Older workers can quarantine unknown formats. Turning a writer off leaves queued jobs, mirrors, receipts, quarantined bodies and Horizon history in their original formats. Keep compatible readers and decoders deployed until those entries are gone.
 
 ## When a worker stops
 

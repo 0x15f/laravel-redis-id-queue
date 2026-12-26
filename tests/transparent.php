@@ -32,8 +32,10 @@ function check(bool $ok, string $reason): void
 $checks = 0;
 $packed = in_array('--packed', $argv, true);
 $compact = in_array('--metadata', $argv, true);
-$compressedVersion = $compact ? 4 : ($packed ? 3 : 2);
-$uncompressedVersion = $compact ? 4 : ($packed ? 3 : 1);
+$defaults = in_array('--defaults', $argv, true);
+$layoutVersion = $defaults ? 5 : ($compact ? 4 : null);
+$compressedVersion = $layoutVersion ?? ($packed ? 3 : 2);
+$uncompressedVersion = $layoutVersion ?? ($packed ? 3 : 1);
 check(isset($argv[1]) && is_file($argv[1].'/vendor/autoload.php'), 'Pass a Horizon checkout with Testbench');
 check(getenv('REDIS_PORT') === '16382', 'Use disposable Redis on port 16382');
 chdir($argv[1]);
@@ -139,10 +141,11 @@ $probe = new EncryptedImport($products);
 foreach (['redis-id', 'horizon-id'] as $driver) {
     $name = "secure-$driver";
     $horizon = $driver === 'horizon-id';
-    $deploy = static function (array $options = []) use ($driver, $name, $horizon, $packed, $compact): array {
+    $deploy = static function (array $options = []) use ($driver, $name, $horizon, $packed, $compact, $defaults): array {
         config(["queue.connections.$name" => $options + [
             'driver' => $driver, 'queue' => $name, 'connection' => 'default', 'migration' => 'id',
             'compact_metadata' => $compact,
+            'compact_defaults' => $defaults,
             'compress_encrypted' => true, 'pack_encrypted' => $packed, 'lazy_events' => $packed, 'codec' => 'zstd', 'mirror_bodies' => true,
             'dashboard_receipts' => $horizon,
         ]]);
@@ -174,7 +177,8 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
     }
 
     // New readers must drain older frames without requiring a rewrite.
-    [, $old] = $deploy(['compact_metadata' => false, 'compress_encrypted' => false, 'pack_encrypted' => false]);
+    [, $old] = $deploy(['compact_metadata' => false, 'compact_defaults' => false,
+        'compress_encrypted' => false, 'pack_encrypted' => false]);
     $base = $old->getQueue($name);
     $old->push($probe);
     $original = $redis->hget("$base:bodies", $redis->lindex($base, 0));
@@ -184,7 +188,7 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
     check(array_pop(CatalogImport::$processed) === $products, 'In-flight v1 payload failed');
 
     if ($packed) {
-        [, $previous] = $deploy(['compact_metadata' => false, 'pack_encrypted' => false]);
+        [, $previous] = $deploy(['compact_metadata' => false, 'compact_defaults' => false, 'pack_encrypted' => false]);
         $id = $previous->push($probe);
         assertFrame($redis->hget("$base:bodies", $redis->lindex($base, 0)), $probe, 2);
         [, $queue] = $deploy();
@@ -196,8 +200,8 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         check(array_pop(CatalogImport::$processed) === $products, 'In-flight v2 payload failed');
     }
 
-    if ($compact) {
-        [, $previous] = $deploy(['compact_metadata' => false, 'pack_encrypted' => true]);
+    if ($compact || $defaults) {
+        [, $previous] = $deploy(['compact_metadata' => false, 'compact_defaults' => false, 'pack_encrypted' => true]);
         $previous->push($probe);
         assertFrame($redis->hget("$base:bodies", $redis->lindex($base, 0)), $probe, 3);
         [, $queue] = $deploy();
@@ -236,7 +240,7 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
                 assertFrame($dashboard->hget($id, 'payload'), $command, $version);
             }
             [, $reader] = $deploy(['codec' => 'none', 'compress_encrypted' => false, 'pack_encrypted' => false,
-                'compact_metadata' => false]);
+                'compact_metadata' => false, 'compact_defaults' => false]);
             $job = $reader->pop();
             assertEncrypted($job->getRawBody(), $command);
             $job->release(0);
@@ -256,8 +260,8 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
     // Packing the encrypted representation can save space without compressing the plaintext.
     // Exclusions keep the original command even when the field names are omitted.
     foreach ([
-        [$probe, ['exclude_encrypted' => [EncryptedImport::class]], $compact ? 4 : 1, 'none'],
-        [new ListenerImport($products), ['exclude_encrypted' => ['supplier:import']], $compact ? 4 : 1, 'none'],
+        [$probe, ['exclude_encrypted' => [EncryptedImport::class]], $layoutVersion ?? 1, 'none'],
+        [new ListenerImport($products), ['exclude_encrypted' => ['supplier:import']], $layoutVersion ?? 1, 'none'],
         [$probe, ['exclude_encrypted' => [ListenerImport::class]], $compressedVersion, 'zstd'],
         [$probe, ['threshold' => 1_000_000], $uncompressedVersion, 'none'],
         [new EncryptedImport(PRODUCT), [], $uncompressedVersion, 'none'],
