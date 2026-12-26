@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace IdQueue;
 
+use IdQueue\Compatibility\Framework;
 use Illuminate\Redis\Connections\Connection;
 use InvalidArgumentException;
 use LengthException;
@@ -195,7 +196,8 @@ LUA;
 
     private const TAKE = <<<'LUA'
 local id = redis.call('lindex', KEYS[1], 0)
-if not id then return nil end
+-- Distinguish a completely idle poll from a future job or live lease.
+if not id then return empty and 0 or nil end
 -- Even polling workers must consume any older producer's wake-ups.
 local notified = empty and quiet and 0 or redis.call('llen', KEYS[6])
 if not KEYS[9] then redis.call('zcard', KEYS[4]) end
@@ -255,6 +257,39 @@ end
 LUA
         ."\n".self::TAKE;
 
+    /** @internal Never skip a reservation based on an earlier observation. */
+    public function stillIdle(): bool
+    {
+        if (! Script::standardKeys($this->redis)) {
+            return false;
+        }
+
+        $client = $this->redis->client();
+        try {
+            if (Framework::isCluster($this->redis)) {
+                // Route to the primary even when the client balances reads
+                // across replicas. Keep Cluster recovery on the script path.
+                return Script::run($this->redis, "return redis.call('exists', KEYS[1], KEYS[2], KEYS[3])",
+                    3, $this->base, $this->base.':delayed', $this->base.':reserved') === 0;
+            }
+            if ($client instanceof \Predis\Client && (
+                $client->getConnection()::class !== \Predis\Connection\StreamConnection::class
+                || $client->getCommandFactory()->getCommandClass('EXISTS') !== \Predis\Command\Redis\EXISTS::class
+            )) {
+                return false;
+            }
+
+            // A false/error response must never be mistaken for integer zero.
+            return $client->exists($this->base, $this->base.':delayed', $this->base.':reserved') === 0;
+        } catch (RuntimeException|\Predis\Response\ServerException|\RedisClusterException $e) {
+            if (str_starts_with($e->getMessage(), 'NOPERM ')) {
+                return false;
+            }
+
+            throw $e;
+        }
+    }
+
     /**
      * A migration must reach Horizon before this worker reserves a job.
      * Plain workers can reserve in the same call even after moving due jobs.
@@ -262,7 +297,7 @@ LUA
      * @return array{string, string, int}|array{migrated: list<array{string, int}>, first?: string}|null
      */
     public function poll(string $token, int $deadline, int $now, int $limit, bool $withBodies,
-        bool $optimizeMigration = false, ?string $migrated = null): ?array
+        bool $optimizeMigration = false, ?string $migrated = null, ?bool &$idle = null): ?array
     {
         if ($limit < 1) {
             throw new InvalidArgumentException('Migration batch size must be positive.');
@@ -276,6 +311,11 @@ LUA
             $this->base.':reserved', $this->base.':leases', $this->base.':notify',
             $this->base.':mirror', $this->base.':quarantine', $this->base.':delayed',
             $token, $deadline, (int) $this->mirrorBodies, $now, $limit, $mode, ...$hint);
+
+        $idle = $item === 0;
+        if ($idle) {
+            return null;
+        }
 
         // IDs are bulk strings, even for a numeric ID. A migration
         // returns an integer flag indicating whether the ready list was empty.

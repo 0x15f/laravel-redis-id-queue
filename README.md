@@ -117,6 +117,7 @@ Publish the optional config file with `php artisan vendor:publish --tag=id-queue
 | `ID_QUEUE_MIRROR_BODIES` | `false` | [Keep a second body hash](docs/Storage.md) for automatic repair |
 | `ID_QUEUE_SPARSE_ATTEMPTS` | `false` | [Allocate attempt counters on first reservation](docs/Counters.md) for new jobs |
 | `ID_QUEUE_NOTIFY` | `true` | Send Redis wake-ups. [Disable only when every worker polls](docs/Notifications.md) with `block_for=null` |
+| `ID_QUEUE_IDLE_PROBE` | `false` | [Reduce traffic on empty queues](docs/IdleProbe.md) with `block_for=null`. Requires primary reads. The first job after idle can take one extra round trip |
 | `ID_QUEUE_REUSE_PENDING` | `false` | [Copy the pending payload inside standalone Redis](OPERATIONS.md#reuse-a-pending-horizon-payload) to reduce dispatch traffic. Requires a shared connection and extra Redis CPU |
 | `ID_QUEUE_INLINE_PUSH` | `false` | [Write pending history and enqueue or schedule a job in one script](docs/InlinePush.md). Requires a stable, shared standalone database and the standard Horizon listener |
 | `ID_QUEUE_DASHBOARD_RECEIPTS` | `false` | [Recover interrupted Horizon updates](OPERATIONS.md#recover-interrupted-horizon-updates). Requires a scheduled repair task |

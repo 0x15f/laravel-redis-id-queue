@@ -55,6 +55,9 @@ final class IdQueue extends RedisQueue
     private bool $lazyDispatch = false;
     private bool $migrationWindow = false;
     private bool $inlinePush = false;
+    private bool $idleProbe = false;
+    /** @var array<string, int> Consecutive empty polls, or a negative cooldown after an immediate miss. */
+    private array $idlePolls = [];
 
     /** @internal */
     public function enableInlinePush(): void
@@ -74,6 +77,8 @@ final class IdQueue extends RedisQueue
         parent::setConfig($config);
         $this->configureMigration($config);
         $this->horizon = $config['driver'] === 'horizon-id';
+        $this->idleProbe = $this->blockFor === null && ($config['idle_probe'] ?? false);
+        $this->idlePolls = [];
         $this->lazyEvents = PHP_VERSION_ID >= 80400 && ($config['lazy_events'] ?? false);
         $this->migrationWindow = $this->horizon && ($config['migration_window'] ?? false);
         $this->lazyDispatch = ! $this->writeLegacy && ($config['lazy_dispatch'] ?? false) && DispatchEvents::supported();
@@ -477,12 +482,26 @@ final class IdQueue extends RedisQueue
         $store = $this->resolvedStore($name);
         $window = $this->migrationWindow ? MigrationWindow::take($this->codec, $name, $this->getConnection()) : null;
         $expected = $window?->next();
+        if ($this->idleProbe) {
+            $streak = $this->idlePolls[$name] ?? 0;
+            if ($streak >= 2 && $streak < 32 && $store->stillIdle()) {
+                $this->idlePolls[$name]++;
+                if ($index === 0) {
+                    $this->secondaryQueueHadJob = false;
+                }
+
+                return null;
+            }
+        }
         $now = $this->currentTime();
         $token = self::identifier();
         $item = $store->poll(
             $token, $now + $this->retryAfter, $now, max(1, $this->migrationBatchSize), $this->horizon,
-            optimizeMigration: true, migrated: $expected
+            optimizeMigration: true, migrated: $expected, idle: $idle
         );
+        if ($this->idleProbe && ($idle || $streak)) {
+            $this->recordPoll($name, $streak, $idle);
+        }
         if (isset($item['migrated'])) {
             $first = $item['first'] ?? null;
             if ($this->migrationWindow && $first !== null) {
@@ -558,6 +577,25 @@ final class IdQueue extends RedisQueue
         }
 
         return $job;
+    }
+
+    private function recordPoll(string $name, int $streak, bool $idle): void
+    {
+        if ($streak < 0) {
+            $this->idlePolls[$name] = $streak + 1;
+        } elseif ($idle && strlen($name) <= 256) {
+            // Bound the hint table for workers that rotate tenant queues.
+            if (count($this->idlePolls) >= 64 && ! isset($this->idlePolls[$name])) {
+                $this->idlePolls = [];
+            }
+            // Force a full poll after every 30 consecutive successful probes.
+            $this->idlePolls[$name] = $streak === 32 ? 2 : $streak + 1;
+        } elseif ($streak === 2) {
+            // The first probe since the last full poll cost an extra round trip.
+            $this->idlePolls[$name] = -16;
+        } else {
+            unset($this->idlePolls[$name]);
+        }
     }
 
     private function reservedEvent(string $name, object $event, Job $job): void

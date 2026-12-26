@@ -81,6 +81,7 @@ final class Rollout
             $entry['migration_window'] ??= $options['migration_window'] ?? false;
             $entry['sparse_attempts'] ??= $options['sparse_attempts'] ?? false;
             $entry['notify'] ??= $options['notify'] ?? true;
+            $entry['idle_probe'] ??= $options['idle_probe'] ?? false;
             $entry['pack_encrypted'] ??= $options['pack_encrypted'] ?? false;
             $entry['compact_metadata'] ??= $options['compact_metadata'] ?? false;
             // No new completion receipts when returning to JSON. Replay outstanding entries first.

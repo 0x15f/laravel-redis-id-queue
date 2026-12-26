@@ -226,6 +226,9 @@ try {
     }
     // This user also lacks EXISTS. A denied shortcut must not skip a due job.
     $polling = new \IdQueue\Store($manager->connection(), 'work', notify: false);
+    if ($polling->stillIdle()) {
+        throw new RuntimeException('An ACL error was treated as proof of an empty queue');
+    }
     if ($polling->poll('unused', 20, 3, 10, false) !== ['migrated' => []]
         || $admin->lrange('batch:work', 0, -1) !== ['first', 'second', 'future']
         || $admin->llen('batch:work:notify') !== 2) {

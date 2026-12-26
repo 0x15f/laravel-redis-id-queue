@@ -24,6 +24,8 @@ return [
     'mirror_bodies' => env('ID_QUEUE_MIRROR_BODIES', false),
     'sparse_attempts' => env('ID_QUEUE_SPARSE_ATTEMPTS', false),
     'notify' => env('ID_QUEUE_NOTIFY', true),
+    // Check empty queues with a smaller request after two empty polls.
+    'idle_probe' => env('ID_QUEUE_IDLE_PROBE', false),
     'dashboard_receipts' => env('ID_QUEUE_DASHBOARD_RECEIPTS', false),
     'dashboard_timestamps' => env('ID_QUEUE_DASHBOARD_TIMESTAMPS', true),
     // Sample successful jobs before the completion write and send metrics with it.

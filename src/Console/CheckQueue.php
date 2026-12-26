@@ -73,6 +73,7 @@ final class CheckQueue extends Command
             'compress_encrypted' => $config['compress_encrypted'] ?? false,
             'retry_after' => $config['retry_after'] ?? 90,
             'notify' => $config['notify'] ?? true,
+            'idle_probe' => ($config['block_for'] ?? null) === null && ($config['idle_probe'] ?? false),
             'block_for' => $config['block_for'] ?? null,
             'codecs' => array_values($codecs),
         ] + $state, JSON_THROW_ON_ERROR));

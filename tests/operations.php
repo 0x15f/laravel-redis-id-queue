@@ -75,7 +75,7 @@ config([
     'app.key' => 'base64:'.base64_encode(random_bytes(32)),
     'queue.connections.preflight' => [
         'driver' => 'redis-id', 'connection' => 'default', 'queue' => 'preflight',
-        'notify' => false, 'compact_metadata' => true, 'lazy_dispatch' => true,
+        'notify' => false, 'idle_probe' => true, 'compact_metadata' => true, 'lazy_dispatch' => true,
         'codec' => 'zstd', 'pack_encrypted' => true, 'compress_encrypted' => false, 'lazy_events' => true,
     ],
 ]);
@@ -84,6 +84,7 @@ verify($kernel->call('id-queue:check', ['connection' => 'preflight']) === 0, 'Fa
 $checked = json_decode($kernel->output(), true, flags: JSON_THROW_ON_ERROR);
 verify($checked['notify'] === false && array_key_exists('block_for', $checked) && $checked['block_for'] === null,
     'Incorrect worker notification policy');
+verify($checked['idle_probe'] === true, 'Missing idle probe setting');
 verify($checked['readable_frame_versions'] === [1, 2, 3, 4] && $checked['compact_metadata'] === true,
     'Incorrect IQ4 capabilities');
 verify($checked['lazy_dispatch'] === \IdQueue\DispatchEvents::supported(), 'Incorrect Laravel event capability');
@@ -91,6 +92,19 @@ verify($checked['migration_window'] === false, 'Unexpected queue-only migration 
 verify($checked['lazy_migrations'] === false, 'Unexpected queue-only lazy migrations');
 verify($checked['pack_encrypted']
     && ! $checked['lazy_events'] && $checked['packable_envelope'] && ! $checked['compress_encrypted'], 'Unexpected packing capabilities');
+
+config(['queue.connections.blocking-probe' => ['driver' => 'redis-id', 'connection' => 'default',
+    'queue' => 'preflight', 'block_for' => 1, 'idle_probe' => true]]);
+verify($kernel->call('id-queue:check', ['connection' => 'blocking-probe']) === 0, 'Blocking preflight failed');
+verify(json_decode($kernel->output(), true, flags: JSON_THROW_ON_ERROR)['idle_probe'] === false,
+    'Blocking workers must never use idle probes');
+config(['queue.connections.invalid-probe' => ['driver' => 'redis-id', 'idle_probe' => 'false']]);
+try {
+    app('queue')->connection('invalid-probe');
+    throw new RuntimeException('Accepted string idle_probe setting');
+} catch (InvalidArgumentException $e) {
+    verify(str_contains($e->getMessage(), 'idle_probe'), 'Unexpected idle probe rejection');
+}
 
 config(['queue.connections.invalid-metadata' => ['driver' => 'redis-id', 'compact_metadata' => 'false']]);
 try {

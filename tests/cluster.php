@@ -138,6 +138,7 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         'retry_after' => 90,
         'mirror_bodies' => $driver === 'horizon-id',
         'sparse_attempts' => $driver === 'horizon-id',
+        'idle_probe' => true,
         'dashboard_receipts' => $driver === 'horizon-id',
         'queue' => 'default',
     ]]);
@@ -163,8 +164,14 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
         foreach ([':bodies', ':attempts', ':delayed', ':reserved', ':leases', ':mirror', ':notify', ':quarantine', ':receipts', ':receipt-due'] as $suffix) {
             check($seed->rawCommand('CLUSTER', 'KEYSLOT', $base.$suffix) === $slot, "Wrong slot for $suffix");
         }
+        $idleStore = new Store($redis, $queue->getQueue($name));
+        check($idleStore->stillIdle() === \IdQueue\Script::standardKeys($redis), 'Unexpected idle probe routing');
+        for ($i = 0; $i < 4; $i++) {
+            check($queue->pop($name) === null, 'Unexpected clustered backlog');
+        }
         $probe = new ClusterProbe(str_repeat("item-$name\0", 500));
         $id = $queue->push($probe, '', $name);
+        check(! $idleStore->stillIdle(), 'Cluster probe ignored the prefixed ready key');
         check($nodes[$port]->lLen($base) === 1, 'Ready key missing on expected primary');
         check($nodes[$port]->hLen($base.':bodies') === 1, 'Payload missing on expected primary');
         check($nodes[$port]->hLen($base.':attempts') === (int) ($driver === 'redis-id'), 'Unexpected initial counter');

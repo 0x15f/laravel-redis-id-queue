@@ -26,7 +26,7 @@ $base = [
         'after_commit' => true, 'retry_after' => 180, 'block_for' => 5, 'migration_batch_size' => -1],
     'second' => ['driver' => 'redis', 'codec' => 'lz4', 'compress_encrypted' => false, 'pack_encrypted' => false,
         'compact_metadata' => false, 'sparse_attempts' => false, 'lazy_events' => false, 'lazy_dispatch' => false,
-        'block_for' => 0, 'notify' => true, 'migration_window' => false, 'lazy_migrations' => false],
+        'block_for' => 0, 'notify' => true, 'idle_probe' => false, 'migration_window' => false, 'lazy_migrations' => false],
     'external' => ['driver' => 'sqs'],
     'fallback' => ['driver' => 'failover', 'connections' => ['redis', 'external']],
 ];
@@ -52,7 +52,7 @@ foreach (['legacy' => 'read', 'id' => true, 'only' => true] as $mode => $dashboa
     foreach ([false, true] as $horizon) {
         $config = applyToQueues(['mode' => $mode, 'compress_encrypted' => true, 'pack_encrypted' => true,
             'compact_metadata' => true, 'sparse_attempts' => true, 'lazy_events' => true, 'lazy_dispatch' => true,
-            'migration_window' => true, 'lazy_migrations' => true], $horizon);
+            'migration_window' => true, 'lazy_migrations' => true, 'idle_probe' => true], $horizon);
         $first = $config->get('queue.connections.redis');
         $second = $config->get('queue.connections.second');
         check($first['driver'] === ($horizon ? 'horizon-id' : 'redis-id'), 'Driver mismatch');
@@ -69,6 +69,7 @@ foreach (['legacy' => 'read', 'id' => true, 'only' => true] as $mode => $dashboa
         check($first['compact_metadata'] === true && $second['compact_metadata'] === false, 'Compact metadata override');
         check($first['block_for'] === ($mode === 'only' ? 5 : null), 'Blocking policy');
         check($first['notify'] === true, 'Wake-ups must be enabled by default');
+        check($first['idle_probe'] && ! $second['idle_probe'], 'Idle probe override');
         check($first['migration'] === ($mode === 'only' ? 'off' : $mode), 'Migration mode');
         check(! $second['compress_encrypted'] && $second['codec'] === 'lz4' && $second['block_for'] === null, 'Overrides');
         check($config->get('queue.connections.external') === $base['external'] &&
@@ -81,6 +82,7 @@ foreach (['legacy' => 'read', 'id' => true, 'only' => true] as $mode => $dashboa
 }
 $config = applyToQueues(['mode' => 'id', 'connections' => 'redis', 'dashboard' => 'read']);
 check($config->get('queue.connections.redis.lazy_events') === false, 'Lazy events must be opt-in');
+check($config->get('queue.connections.redis.idle_probe') === false, 'Idle probes must be opt-in');
 check($config->get('queue.connections.redis.lazy_dispatch') === false, 'Lazy dispatch must be opt-in');
 check($config->get('queue.connections.redis.migration_window') === false, 'Migration window must be opt-in');
 check($config->get('queue.connections.redis.lazy_migrations') === false, 'Lazy migrations must be opt-in');
