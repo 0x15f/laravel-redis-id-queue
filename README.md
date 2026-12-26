@@ -59,10 +59,12 @@ Use a trusted Redis instance with persistence, sufficient memory and `noeviction
 ## Switch existing queues
 
 ```sh
-composer require "0x15f/laravel-redis-id-queue:^0.3"
+composer require 0x15f/laravel-redis-id-queue
 ```
 
 Installation leaves existing queues alone. Laravel discovers the service provider. The steps below apply to **all Redis queue connections**. Other drivers keep their existing configuration.
+
+**Check integrations before enabling dual reads.** Even in `legacy` mode, the driver name changes and `getQueue()` returns the ID queue key. Code that scans raw `queues:*` members for job metadata or filters on the `redis` driver needs to handle both layouts. The two migration modes also disable blocking pops. Check idle worker CPU and polling frequency before expanding the rollout.
 
 ### 1. Deploy readers everywhere
 
