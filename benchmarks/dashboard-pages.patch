@@ -1,0 +1,116 @@
+diff --git a/config/id-queue.php b/config/id-queue.php
+index 71336f2..ce0d803 100644
+--- a/config/id-queue.php
++++ b/config/id-queue.php
+@@ -26,6 +26,8 @@ return [
+     'notify' => env('ID_QUEUE_NOTIFY', true),
+     'dashboard_receipts' => env('ID_QUEUE_DASHBOARD_RECEIPTS', false),
+     'dashboard_timestamps' => env('ID_QUEUE_DASHBOARD_TIMESTAMPS', true),
++    // Fetch a page of Horizon hashes with a single bounded Lua read.
++    'dashboard_pages' => env('ID_QUEUE_DASHBOARD_PAGES', false),
+     // Sample successful jobs before the completion write and send metrics with it.
+     'inline_metrics' => env('ID_QUEUE_INLINE_METRICS', false),
+
+diff --git a/src/DashboardRepository.php b/src/DashboardRepository.php
+index af0a2d8..dc8f1ff 100644
+--- a/src/DashboardRepository.php
++++ b/src/DashboardRepository.php
+@@ -17,6 +17,27 @@ use Laravel\Horizon\Repositories\RedisJobRepository;
+  */
+ final class DashboardRepository extends RedisJobRepository
+ {
++    private const PAGE_FIELDS = [
++        'id', 'connection', 'queue', 'name', 'status', 'payload', 'exception', 'context',
++        'failed_at', 'completed_at', 'retried_by', 'reserved_at', 'delay', 'iq_attempts',
++    ];
++
++    // Keep the row order and nil values of the ordinary HMGET pipeline.
++    private const PAGE = <<<'LUA'
++local rows, bytes = {}, 0
++for i, id in ipairs(KEYS) do
++    local row = redis.pcall('hmget', id, 'id', 'connection', 'queue', 'name', 'status', 'payload',
++        'exception', 'context', 'failed_at', 'completed_at', 'retried_by', 'reserved_at', 'delay', 'iq_attempts')
++    if row.err then return {} end
++    rows[i] = row
++    -- After crossing the budget use the normal pipeline for the whole page.
++    -- Never split a PhpRedis Cluster transaction into two different snapshots.
++    bytes = bytes + #(row[6] or '') + #(row[7] or '') + #(row[8] or '') + #(row[11] or '')
++    if bytes >= 1048576 and i < #KEYS then return {} end
++end
++return rows
++LUA;
++
+     private Codec $reader;
+
+     public function __construct(Factory $redis)
+@@ -548,6 +569,14 @@ LUA, 2, $payload->retryOf(), $payload->id(), $payload->id(), $failed ? 'failed'
+                 return [$this->connection()->hmget(reset($ids), $this->keys)];
+             }
+
++            if (count($ids) >= 4 && count($ids) <= 50 && $this->keys === self::PAGE_FIELDS
++                && config('id-queue.dashboard_pages') === true) {
++                $page = Script::readPage($this->connection(), self::PAGE, $ids);
++                if ($page !== null) {
++                    return $page;
++                }
++            }
++
+             return $this->pipeline(function ($pipe) use ($ids) {
+                 foreach ($ids as $id) {
+                     $pipe->hmget($id, $this->keys);
+diff --git a/src/Script.php b/src/Script.php
+index 645270d..c064331 100644
+--- a/src/Script.php
++++ b/src/Script.php
+@@ -32,6 +32,37 @@ final class Script
+         return self::execute($connection, $script, $keys, $args);
+     }
+
++    /** @internal The caller owns Cluster recovery and re-resolves the connection on read retry. */
++    public static function readPage(Connection $connection, string $script, array $ids): ?array
++    {
++        if (! self::standardKeys($connection)) {
++            return null;
++        }
++        $client = $connection->client();
++        if ($client instanceof Client
++            && $client->getCommandFactory()->getCommandClass('HMGET') !== \Predis\Command\Redis\HMGET::class) {
++            return null;
++        }
++        foreach ($ids as $id) {
++            if (! is_string($id) || strlen($id) > 128) {
++                return null;
++            }
++        }
++
++        try {
++            $rows = self::execute($connection, $script, count($ids), array_values($ids));
++        } catch (RuntimeException|ServerException|\RedisClusterException $e) {
++            // A dashboard reader may only be allowed to use HMGET.
++            if (str_starts_with($e->getMessage(), 'NOPERM ') || str_starts_with($e->getMessage(), 'READONLY ')) {
++                return null;
++            }
++
++            throw $e;
++        }
++
++        return is_array($rows) && count($rows) === count($ids) ? $rows : null;
++    }
++
+     /** Custom command processors may rewrite the entire key instead of prepending a prefix. */
+     public static function standardKeys(Connection $connection): bool
+     {
+diff --git a/src/ServiceProvider.php b/src/ServiceProvider.php
+index ddbbc70..84a1dfe 100644
+--- a/src/ServiceProvider.php
++++ b/src/ServiceProvider.php
+@@ -102,6 +102,9 @@ final class ServiceProvider extends Provider
+         if (! is_bool(config('id-queue.inline_push', false))) {
+             throw new InvalidArgumentException('ID_QUEUE_INLINE_PUSH must be true or false.');
+         }
++        if (! is_bool(config('id-queue.dashboard_pages', false))) {
++            throw new InvalidArgumentException('ID_QUEUE_DASHBOARD_PAGES must be true or false.');
++        }
+
+         if (class_exists(\Laravel\Horizon\Repositories\RedisJobRepository::class)) {
+             $this->app->bind(\Laravel\Horizon\Listeners\MarshalFailedEvent::class, HorizonFailure::class);

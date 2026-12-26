@@ -254,8 +254,8 @@ final class IdQueue extends RedisQueue
         $key = $this->getQueue($queue);
         $decoded = null;
         if (is_object($job) && ! $job instanceof \Closure) {
-            // Keep Laravel's original JSON for events. Reuse the array for
-            // large commands only when JSON would round-trip it unchanged.
+            // Keep Laravel's original JSON for events. Reuse the array
+            // only when JSON would round-trip it unchanged.
             $value = $this->createPayloadArray($job, $key, $data);
             $value['delay'] = isset($delay) ? $this->secondsUntil($delay) : null;
             // Only scalar metadata can safely pass through the splice path.
@@ -273,7 +273,7 @@ final class IdQueue extends RedisQueue
                     $value['displayName'] ?? 'unknown', $key, json_last_error(), json_last_error_msg()
                 ), $value);
             }
-            if ($json instanceof EventJson || (strlen($json) >= 4096 && ($reuse ?? self::canReusePayload($value)))) {
+            if ($json instanceof EventJson || ($reuse ?? self::canReusePayload($value))) {
                 $decoded = $value;
             }
             unset($value);

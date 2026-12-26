@@ -48,7 +48,7 @@ final class PendingPayload extends JobPayload
     {
         // A non-ASCII field near the start rules out reuse immediately.
         // Check a bounded prefix before walking a large multilingual job.
-        if (preg_match('/[\x80-\xff]/', substr($json, 0, 1024)) !== 0) {
+        if (strlen($json) >= 4096 && preg_match('/[\x80-\xff]/', substr($json, 0, 1024)) !== 0) {
             return false;
         }
 

@@ -2,6 +2,8 @@
 
 Run the commands from the repository root in one Bash session. The [recorded results](BENCHMARK.md) can be rebuilt offline with Python 3.10+ and its standard library. A fresh run also needs PHP, Testbench and isolated Redis instances.
 
+The [small job comparison](docs/SmallDispatch.md#reproduce) isolates payload preparation and measures enqueue, drain and dashboard reads. It includes a separate experiment with Lua page reads that was excluded from production code.
+
 The [lazy migration comparison](docs/LazyMigrations.md#reproduce) uses only Horizon's stock migration listener. It measures PHP heap, CPU, throughput and traffic with two writer configurations and checks migration by inspecting the dashboard records.
 
 The [delayed push comparison](docs/DelayedPush.md#reproduce) checks enqueue script counts, scheduling and Horizon storage for plain and encrypted jobs. The [migration window comparison](docs/MigrationWindow.md#reproduce) measures repeated transfers during reservation. It includes separate runs for retries, plain Redis queues and all four combinations of frame reuse and deferred Horizon events.

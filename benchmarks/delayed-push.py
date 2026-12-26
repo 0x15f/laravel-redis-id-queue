@@ -114,15 +114,15 @@ $lazy = method_exists($queue, 'usesLazyDispatch') && $queue->usesLazyDispatch();
     return script
 
 
-def validate(row, expected):
+def validate(row, expected, *, fingerprints=SOURCES, previous_delayed=False):
     case, repeat, version = expected
     client, delayed, tags, kind, size, encrypted = case
     baseline, tuned = version == 'v0.3.0', version == 'tuned'
-    combined = not baseline and (not delayed or version != 'previous')
+    combined = not baseline and (not delayed or version != 'previous' or previous_delayed)
     calls = N if combined else 2 * N
     scripts = (0, calls) if baseline and client == 'predis' else (calls, 0)
     if (tuple(row[k] for k in FIELDS) != case or row['version'] != version or row['repeat'] != repeat
-            or row['source_sha256'] != SOURCES[version] or row['codec'] != 'zstd'
+            or row['source_sha256'] != fingerprints[version] or row['codec'] != 'zstd'
             or row['n'] != N or row['completed'] != N or row['repository'] != r'IdQueue\DashboardRepository'
             or row['tagged'] != (tags != 'tagless') or row['monitored'] != (tags == 'monitored')
             or row['monitored_jobs'] != (N if tags == 'monitored' else 0)
@@ -140,16 +140,17 @@ def validate(row, expected):
         raise ValueError('Unexpected queued or retained memory')
 
 
-def run(args):
+def run(args, *, suite=None):
+    suite = suite or sys.modules[__name__]
     env = {k: v for k, v in os.environ.items() if not k.startswith(('REDIS_', 'BENCH_', 'ID_QUEUE_'))}
     env.update(REDIS_PORT=PORT, BENCH_DISPOSABLE_REDIS_PORT=PORT, BENCH_REDIS_ID=args.run_id)
     root = args.horizon.resolve()
     with TemporaryDirectory() as tmp:
         trees = {'v0.3.0': args.baseline, 'previous': args.previous, 'candidate': performance.HERE.parent}
-        scripts = {v: prepare(source, Path(tmp) / v, v) for v, source in trees.items()}
+        scripts = {v: suite.prepare(source, Path(tmp) / v, v) for v, source in trees.items()}
         scripts['tuned'] = scripts['candidate']
         with args.raw.open('x') as out:
-            for expected in plan():
+            for expected in suite.plan():
                 case, repeat, version = expected
                 client, delayed, tags, kind, size, encrypted = case
                 tuned = str(int(version == 'tuned'))
@@ -164,22 +165,24 @@ def run(args):
                 if result.returncode or not result.stdout.startswith('{'):
                     raise RuntimeError(result.stdout + result.stderr)
                 row = json.loads(result.stdout)
-                row.update(version=version, tags=tags, source_sha256=SOURCES[version],
+                row.update(version=version, tags=tags, source_sha256=suite.SOURCES[version],
                            memory=[json.loads(line) for line in result.stderr.splitlines()])
-                validate(row, expected)
+                suite.validate(row, expected)
                 print(json.dumps(row, separators=(',', ':')), file=out, flush=True)
                 print(*expected, flush=True)
 
 
-def summarize(args):
+def summarize(args, *, suite=None):
+    suite = suite or sys.modules[__name__]
     groups = defaultdict(list)
     with args.raw.open() as raw:
-        for expected, row in zip(plan(), map(json.loads, raw), strict=True):
-            validate(row, expected)
+        for expected, row in zip(suite.plan(), map(json.loads, raw), strict=True):
+            suite.validate(row, expected)
             case, _, version = expected
             m = performance.measure(row)
             before, queued, retained = row['memory']
             a = row['enqueue']
+            m.update(suite.read_metrics(row))
             m.update(enqueue_php_us=a['php_cpu_us']/N, enqueue_redis_us=a['redis']['cpu_us']/N,
                      enqueue_extra_B=a['php_extra_bytes'], worker_extra_B=row['drain']['php_extra_bytes'],
                      scripts=(row['enqueue_evalsha'] + row['enqueue_eval'])/N,
@@ -198,7 +201,11 @@ def summarize(args):
     print(sum(r['jobs'] for r in output), 'verified jobs in', len(output), 'groups')
 
 
-if __name__ == '__main__':
+def read_metrics(row):
+    return {}
+
+
+def main(suite=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('raw', type=Path)
     parser.add_argument('csv', type=Path)
@@ -210,5 +217,9 @@ if __name__ == '__main__':
     if any((args.horizon, args.baseline, args.previous, args.run_id)):
         if not (args.horizon and args.baseline and args.previous and re.fullmatch('[0-9a-f]{40}', args.run_id or '')):
             parser.error('New measurements require --horizon, --baseline, --previous and --run-id')
-        run(args)
-    summarize(args)
+        run(args, suite=suite)
+    summarize(args, suite=suite)
+
+
+if __name__ == '__main__':
+    main()

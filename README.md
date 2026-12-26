@@ -39,7 +39,7 @@ Encrypted compression adds CPU work on dispatch, reservation and dashboard reads
 
 **Batches of delayed jobs** can [defer full Horizon payloads](docs/LazyMigrations.md) to reduce worker memory on PHP 8.4+ with the stock migration listener. Separately, [reusing frames across reservations](docs/MigrationWindow.md) cut median worker traffic by 29% and raised peak worker heap by 17% in a single-worker test. Leave frame reuse off when jobs run slowly or many workers compete for the same queue.
 
-See [dispatch event encoding](docs/DispatchJson.md), [PHP attributes and magic getters](docs/Attributes.md), [dispatch costs](docs/DispatchCost.md) and [successful jobs and replication](docs/Success.md) for other workloads. The [migration benchmarks](docs/Reservations.md), [compression thresholds](docs/Thresholds.md) and [validation report](docs/Validation.md) cover delayed jobs, small payloads and failover.
+See [small jobs and payload hooks](docs/SmallDispatch.md), [dispatch event encoding](docs/DispatchJson.md), [PHP attributes and magic getters](docs/Attributes.md), [dispatch costs](docs/DispatchCost.md) and [successful jobs and replication](docs/Success.md) for other workloads. The [migration benchmarks](docs/Reservations.md), [compression thresholds](docs/Thresholds.md) and [validation report](docs/Validation.md) cover delayed jobs, small payloads and failover.
 
 ## Requirements
 

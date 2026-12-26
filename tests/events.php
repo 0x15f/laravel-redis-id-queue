@@ -273,6 +273,39 @@ foreach (['eager' => [false, false], 'lazy' => [true, false], 'producer' => [fal
     }
     verify($dispatch === [] && $queue->size() === 0, 'Invalid metadata reached a listener or the queue');
 }
+// Small scalar jobs can reuse the dispatch array, including Unicode and
+// escaped control bytes. References and floats still need a JSON snapshot.
+$reference = 'before';
+$app['events']->listen(JobQueueing::class, static function () use (&$reference) {
+    $reference = 'after';
+});
+foreach ([EventProbe::class, SecretEventProbe::class] as $type) {
+    foreach ([['shop' => '42', 'active' => true, 'region' => null], ['shop' => '東京'],
+        ['amount' => 1.0], ['shop' => &$reference], ['type' => 'overwritten']] as $hook) {
+        $reference = 'before';
+        $dispatch = [];
+        $probe = new $type("small/\"\\\n\0");
+        $id = $queue->push($probe);
+        $raw = $dispatch[0][1];
+        verify(strlen($raw) < 4096 && $dispatch[3][1] === $raw, 'Unexpected small dispatch snapshot');
+        $laravel = json_decode($raw, true, flags: JSON_THROW_ON_ERROR);
+        verify($raw === json_encode($laravel, JSON_UNESCAPED_UNICODE), 'Small Laravel event bytes changed');
+        $expected = array_merge($laravel, ['type' => 'job', 'tags' => $probe->tags(), 'silenced' => false,
+            'pushedAt' => $dispatch[1][1]->decoded['pushedAt']]);
+        foreach ([$dispatch[1][1], $dispatch[2][1]] as $payload) {
+            verify($payload->decoded === $expected && $payload->value === json_encode($expected),
+                'Small Horizon dispatch bytes or normalized metadata changed');
+        }
+        $job = $queue->pop();
+        $data = $job->payload();
+        $command = $data['data']['command'];
+        verify($job->getJobId() === $id && ($type === EventProbe::class ? $command : app('encrypter')->decrypt($command))
+            === serialize($probe), 'Small job command changed');
+        unset($expected['data']['command'], $data['data']['command']);
+        verify($data === $expected, 'Stored metadata diverged from the dispatch snapshot');
+        $job->delete();
+    }
+}
 Queue::createPayloadUsing(null);
 verify(EventProbe::$handled === 28, 'Dispatch probes did not run');
 echo 'PASS '.getenv('REDIS_CLIENT')." Horizon event metadata, snapshots, release, migration and delivery\n";

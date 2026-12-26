@@ -69,9 +69,10 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
     $base = $queue->getQueue(null);
     $redis = $queue->getConnection();
     $body = str_repeat("inventory/$driver/é", 1024);
+    $small = str_repeat("inventory/$driver/é", 56);
     if ($phase === 'sparse' || $phase === 'dense') {
         verify($queue->size() === 0, 'Use a fresh prefix');
-        $queue->push(new CounterProbe($body));
+        $queue->push(new CounterProbe($small));
         $queue->later(0, new CounterProbe($body));
         // Two due jobs while the immediate job is still at the head let
         // a new worker exercise lazy migrations on an older producer's data.
@@ -89,6 +90,7 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
     } elseif ($phase === 'release') {
         $job = $queue->pop();
         verify($job->attempts() === 1, 'First attempt');
+        verify(strlen($job->getRawBody()) < 4096, 'Expected a small encrypted immediate payload');
         $job->release(0);
     } else {
         verify($phase === 'drain', 'Unknown phase');
@@ -102,7 +104,7 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
                 verify($record->status === 'completed', 'Missing Horizon completion');
             }
         }
-        verify(CounterProbe::$received === [$body, $body, $body] && $queue->size() === 0, 'Delivery mismatch');
+        verify(CounterProbe::$received === [$body, $body, $small] && $queue->size() === 0, 'Delivery mismatch');
         foreach ([':attempts', ':bodies', ':leases', ':quarantine', ':notify'] as $suffix) {
             verify(! $redis->exists($base.$suffix), 'Unexpected queue residue');
         }
