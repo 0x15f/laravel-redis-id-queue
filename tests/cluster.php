@@ -307,3 +307,6 @@ foreach (['redis-id', 'horizon-id'] as $driver) {
 }
 
 echo "Redis Cluster ($client), three primaries, $checks checks passed".PHP_EOL;
+
+require __DIR__."/batches.php";
+checkMigrationChunks($redis);

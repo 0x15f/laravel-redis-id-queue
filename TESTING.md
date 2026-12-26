@@ -2,6 +2,8 @@
 
 Run the commands from the repository root in one Bash session. The [recorded results](BENCHMARK.md) can be rebuilt offline with Python 3.10+ and its standard library. A fresh run also needs PHP, Testbench and isolated Redis instances.
 
+For the latest comparisons, reproduce the [queue and Horizon measurements](docs/Redis.md#reproduce), [migration with a replica](docs/MigrationCosts.md#reproduce) and [small job threshold tests](docs/Thresholds.md#reproduce). Each report links to its raw samples.
+
 For the 0.3 rollout, see the [validation report](docs/Validation.md), [encrypted benchmarks](docs/EncryptedBenchmarks.md), [worker crash test](docs/Soak.md) and [memory pressure checks](docs/Pressure.md). Run pressure and failover tests on isolated disposable infrastructure. The commands below reproduce the original dashboard matrix.
 
 For changes after v0.3.0, run the [three-version comparison](docs/Dispatch.md#reproduce), [delayed jobs](docs/Due.md#reproduce), [inspection](docs/Inspection.md#reproduce), the [additional workloads](docs/Coverage.md#reproduce) and [idle, ready and delayed queue measurements](docs/Polling.md#reproduce) on separate disposable Redis instances. The [validation report](docs/Validation.md) includes the mixed-worker checks.

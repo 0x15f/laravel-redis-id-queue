@@ -1,0 +1,30 @@
+--- due.py
++++ due.py
+@@ -21 +21 @@
+-    'previous': '2e2a61cae910736bd2c2dd09076b5176d849c572aa0e470bf91c1849382dbed3',
++    'previous': '565279d09457649024e385e6c466db27f8c90702328ed98816f429c6c5657d36',
+@@ -25,7 +25,5 @@
+-    ('redis-id', False, 1, False, 'catalog', 4096),
+-    ('redis-id', True, 1, True, 'catalog', 4096),
+-    ('horizon-id', False, 1, False, 'catalog', 256),
+-    ('horizon-id', False, 1, False, 'catalog', 4096),
+-    ('horizon-id', False, 1, True, 'catalog', 4096),
+-    ('horizon-id', False, 1, True, 'mixed', 65536),
+-    ('horizon-id', False, 100, True, 'catalog', 4096),
++    (mode, False, batch, encrypted, 'catalog', 256)
++    for mode in ('redis-id', 'horizon-id') for batch in (1, 100) for encrypted in (False, True)
++] + [
++    ('horizon-id', True, 1, True, 'catalog', 256),
++    ('horizon-id', False, 100, False, 'catalog', 4096),
+@@ -33 +30,0 @@
+-    ('horizon-id', True, 1, True, 'catalog', 4096),
+@@ -87 +84,5 @@
+-            groups.setdefault((row['transport'], *case), {}).setdefault(row['variant'], []).append(bench.measure(row))
++            groups.setdefault((row['transport'], *case), {}).setdefault(row['variant'], []).append({
++                **bench.measure(row), 'drain_extra_B': row['drain']['php_extra_bytes'],
++                'drain_redis_us': row['drain']['redis']['cpu_us'] / row['n'],
++                'drain_php_us': row['drain']['php_cpu_us'] / row['n'],
++            })
+@@ -96 +97 @@
+-            for metric in ('jobs_s', 'php_us', 'redis_us', 'php_extra_B', 'queue_B', 'drain_B', 'resp_B',
++            for metric in ('drain_extra_B', 'drain_redis_us', 'drain_php_us', 'jobs_s', 'php_us', 'redis_us', 'php_extra_B', 'queue_B', 'drain_B', 'resp_B',

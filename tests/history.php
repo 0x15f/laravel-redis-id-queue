@@ -116,6 +116,37 @@ verify($tags->monitored($watch) === [], 'Expected an empty monitoring set after 
 $tags->monitor('history:probe');
 $probe = new HistoryProbe;
 
+// Check restoration offsets on all three completion paths. A hash may
+// have lost one field even if the status and dispatch timestamp remain.
+foreach (['id', 'payload'] as $missing) {
+    foreach ([false, true] as $fail) {
+        $id = $q->push($probe);
+        $r->hdel($id, $missing);
+        $reserved = $q->pop();
+        verify($r->hget($id, 'id') === $id && str_starts_with($r->hget($id, 'payload'), "IQ\x02"),
+            'Reservation left a partial hash');
+        $r->hdel($id, $missing);
+        if ($fail) {
+            $reserved->fail(new class('restore failure') extends RuntimeException {
+                public function context(): array
+                {
+                    return ['reason' => 'probe'];
+                }
+            });
+            verify(str_contains($r->hget($id, 'exception'), 'restore failure')
+                && json_decode($r->hget($id, 'context'), true) === ['reason' => 'probe'], 'Failure fields shifted');
+        } else {
+            $reserved->fire();
+            verify(is_numeric($r->zscore('monitored_jobs', $id)), 'Missing monitored completion');
+        }
+        $restored = $jobs->getJobs([$id])->sole();
+        verify($restored->status === ($fail ? 'failed' : 'completed')
+            && $restored->connection === 'history' && $restored->queue === 'orders', 'Restored wrong status or route');
+        $restoredBody = json_decode($restored->payload, true, flags: JSON_THROW_ON_ERROR);
+        verify($restoredBody['attempts'] === 1 && $restoredBody['uuid'] === $id, 'Restored wrong attempt or UUID');
+    }
+}
+
 // The dashboard hash may have expired by reservation or completion. Both
 // fallback paths should use the same codec settings as the initial write.
 $parent = $q->push($probe);

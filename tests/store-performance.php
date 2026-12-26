@@ -145,3 +145,6 @@ foreach ($client === 'predis' ? [true, false] : [true] as $exceptions) {
         }
     }
 }
+
+require __DIR__."/batches.php";
+checkMigrationChunks($redis);

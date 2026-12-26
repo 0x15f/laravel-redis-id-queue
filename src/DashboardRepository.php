@@ -143,12 +143,11 @@ local restore = ARGV[3] == '1'
 for i = 1, restore and 1 or #KEYS do
     local key = KEYS[i]
     local attempt, pushed, json = ARGV[i * 3 + 1], ARGV[i * 3 + 2], ARGV[i * 3 + 3]
-    local fields = redis.call('hmget', key, 'status', 'iq_attempts', 'iq_pushed')
+    local fields = redis.call('hmget', key, 'status', 'iq_attempts', 'iq_pushed', 'id')
     local status, previous, active = fields[1], tonumber(fields[2]) or -1, fields[3]
     local same = not active or active == '' or pushed == '' or pushed == active
     if same and status ~= 'completed' and status ~= 'failed' and previous <= tonumber(attempt) then
-        local complete = previous >= 0 and redis.call('hexists', key, 'payload') == 1
-            and redis.call('hexists', key, 'id') == 1
+        local complete = previous >= 0 and fields[4] and redis.call('hexists', key, 'payload') == 1
         if not complete and restore then
             redis.call('zadd', KEYS[2], -ARGV[1], ARGV[7])
             redis.call('zadd', KEYS[3], -ARGV[1], ARGV[7])
@@ -274,35 +273,37 @@ LUA, count($keys), ...$keys, ...$args);
     private function finish($connection, $queue, JobPayload $payload, string $index, int $ttl, $exception = null): bool
     {
         $keys = [$payload->id(), $index, 'pending_jobs'];
-        $args = [$payload->id(), $this->timestamp(), $payload->decoded['attempts'] ?? 0,
-            $this->expires($ttl), $index];
+        // Pass the dispatch marker on every completion. Only failures need
+        // exception fields. The full index name already travels as a Redis key.
+        $args = [$keys[0], $this->timestamp(), $payload->decoded['attempts'] ?? 0,
+            $this->expires($ttl), (int) ($index === 'monitored_jobs'), $payload->decoded['pushedAt'] ?? ''];
         if ($exception !== null) {
             array_push($keys, 'recent_failed_jobs', 'completed_jobs', 'silenced_jobs');
             array_push($args, (string) $exception, method_exists($exception, 'context')
                 ? (string) json_encode($exception->context()) : '');
         }
 
-        $args = array_pad($args, 7, '');
-        $args[] = $payload->decoded['pushedAt'] ?? '';
         $script = <<<'LUA'
-local fields = redis.call('hmget', KEYS[1], 'status', 'iq_attempts', 'iq_pushed')
+local fields = redis.call('hmget', KEYS[1], 'status', 'iq_attempts', 'iq_pushed', 'id')
 local status, previous, pushed = fields[1], tonumber(fields[2]) or -1, fields[3]
-if pushed and pushed ~= '' and ARGV[8] ~= '' and pushed ~= ARGV[8] then return 0 end
+if pushed and pushed ~= '' and ARGV[6] ~= '' and pushed ~= ARGV[6] then return 0 end
 if previous > tonumber(ARGV[3]) or status == 'failed'
-    or (status == 'completed' and ARGV[5] ~= 'monitored_jobs' and previous >= 0) then return 0 end
-if previous < 0 or redis.call('hexists', KEYS[1], 'payload') == 0 or redis.call('hexists', KEYS[1], 'id') == 0 then
-    if not ARGV[9] then return -1 end
-    redis.call('hset', KEYS[1], 'id', ARGV[1], 'connection', ARGV[9], 'queue', ARGV[10],
-        'name', ARGV[11], 'payload', ARGV[12], 'created_at', ARGV[2], 'iq_pushed', ARGV[8])
+    or (status == 'completed' and ARGV[5] ~= '1' and previous >= 0) then return 0 end
+local failed = #KEYS > 3
+if previous < 0 or not fields[4] or redis.call('hexists', KEYS[1], 'payload') == 0 then
+    local offset = failed and 9 or 7
+    if not ARGV[offset] then return -1 end
+    redis.call('hset', KEYS[1], 'id', ARGV[1], 'connection', ARGV[offset], 'queue', ARGV[offset+1],
+        'name', ARGV[offset+2], 'payload', ARGV[offset+3], 'created_at', ARGV[2], 'iq_pushed', ARGV[6])
 end
 redis.call('zadd', KEYS[2], -ARGV[2], ARGV[1])
 redis.call('zrem', KEYS[3], ARGV[1])
-if ARGV[5] == 'failed_jobs' then
+if failed then
     redis.call('zadd', KEYS[4], -ARGV[2], ARGV[1])
     redis.call('zrem', KEYS[5], ARGV[1])
     redis.call('zrem', KEYS[6], ARGV[1])
     redis.call('hset', KEYS[1], 'status', 'failed', 'failed_at', ARGV[2],
-        'exception', ARGV[6], 'context', ARGV[7], 'iq_attempts', ARGV[3])
+        'exception', ARGV[7], 'context', ARGV[8], 'iq_attempts', ARGV[3])
 elseif status ~= 'completed' then
     redis.call('hset', KEYS[1], 'status', 'completed', 'completed_at', ARGV[2], 'iq_attempts', ARGV[3])
 else

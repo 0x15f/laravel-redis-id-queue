@@ -57,3 +57,31 @@ foreach ([
     }
 }
 echo "PASS $client tag permissions and fallback\n";
+
+
+// A deployment may grant ZREM but not the range variant. Verify the script
+// moves only the selected prefix and still wakes one consumer per moved job.
+$user = 'batch-'.bin2hex(random_bytes(8));
+$password = bin2hex(random_bytes(32));
+if (! $admin->rawCommand('ACL', 'SETUSER', $user, 'reset', 'on', '>'.$password,
+    '+ping', '+select', '+client', '+eval', '+evalsha', '+zrangebyscore',
+    '+llen', '+rpush', '+zrem', '~batch:*')) {
+    throw new RuntimeException($admin->getLastError());
+}
+try {
+    $manager = new RedisManager($app, $client, ['options' => ['prefix' => 'batch:'], 'default' => [
+        'host' => '127.0.0.1', 'port' => 16845, 'username' => $user, 'password' => $password,
+    ]]);
+    $store = new \IdQueue\Store($manager->connection(), 'work');
+    $admin->zadd('batch:work:delayed', 1, 'first', 2, 'second', 3, 'future');
+    $store->migrate(2, 100, false);
+    if ($admin->lrange('batch:work', 0, -1) !== ['first', 'second']
+        || $admin->zrange('batch:work:delayed', 0, -1) !== ['future']
+        || $admin->llen('batch:work:notify') !== 2) {
+        throw new RuntimeException('Range command permission fallback failed');
+    }
+} finally {
+    $admin->rawCommand('ACL', 'DELUSER', $user);
+    $admin->del('batch:work', 'batch:work:delayed', 'batch:work:notify');
+}
+echo "PASS $client migration with ZREM only\n";

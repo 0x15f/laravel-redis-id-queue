@@ -108,13 +108,13 @@ LUA;
     // moved without payloads. A plain worker can still reserve immediately.
     private const MIGRATE = <<<'LUA'
 local function migrate(delayed, now, limit, withBodies)
+    -- Idle and immediate polls need no migration tables or destination checks.
+    local scheduled = redis.call('zrangebyscore', delayed, '-inf', now, 'limit', 0, limit)
+    local expired = redis.call('zrangebyscore', KEYS[4], '-inf', now, 'limit', 0, limit)
+    if #scheduled == 0 and #expired == 0 then return nil end
     local ready, bodies, attempts, reserved, leases, notify, mirror = unpack(KEYS, 1, 7)
-    local sources, due = {delayed, reserved}, {}
-    for i = 1, 2 do
-        due[i] = redis.call('zrangebyscore', sources[i], '-inf', now, 'limit', 0, limit)
-    end
-    if #due[1] + #due[2] == 0 then return nil end
-    local moved = {}
+    local sources, due = {delayed, reserved}, {scheduled, expired}
+    local moved, signals = {}, {}
     -- Preflight both destinations before moving the first item in either batch.
     local ahead = redis.call('llen', ready)
     redis.call('llen', notify)
@@ -127,9 +127,11 @@ local function migrate(delayed, now, limit, withBodies)
     -- Each source gets its own budget, so a delayed backlog cannot starve
     -- expired leases. Let one oversized job through per source to ensure progress.
     for i = 1, 2 do
-        local bytes = 0
-        for _, id in ipairs(due[i]) do
-            if withBodies then
+        local ids = due[i]
+        local count = #ids
+        if withBodies then
+            local bytes = 0
+            for index, id in ipairs(ids) do
                 local body = redis.call('hget', bodies, id) or redis.call('hget', mirror, id)
                 if body then
                     local size = #body
@@ -138,15 +140,38 @@ local function migrate(delayed, now, limit, withBodies)
                         local a, b, c, d = string.byte(body, 5, 8)
                         size = math.max(size, ((a * 256 + b) * 256 + c) * 256 + d)
                     end
-                    if bytes > 0 and bytes + size > 2097152 then break end
+                    if bytes > 0 and bytes + size > 2097152 then
+                        count = index - 1
+                        break
+                    end
                     bytes = bytes + size
                     moved[#moved + 1] = {body, tonumber(redis.call('hget', attempts, id)) or 0}
                 end
             end
-            redis.call('rpush', ready, id)
-            redis.call('zrem', sources[i], id)
-            if i == 2 then redis.call('hdel', leases, id) end
+        end
+        -- Preserve order, including missing bodies that must reach quarantine.
+        -- Bound unpack even when the configured batch exceeds Lua's stack.
+        if count == 1 then
+            redis.call('rpush', ready, ids[1])
+            redis.call('zrem', sources[i], ids[1])
+            if i == 2 then redis.call('hdel', leases, ids[1]) end
             redis.call('rpush', notify, 1)
+        elseif count > 1 then
+            for j = #signals + 1, math.min(count, 100) do signals[j] = 1 end
+            for start = 1, count, 100 do
+                local last = math.min(start + 99, count)
+                redis.call('rpush', ready, unpack(ids, start, last))
+                -- ZRANGEBYSCORE began at -inf with offset zero. Nothing
+                -- can interleave, so each chunk is still the first N members.
+                -- Replicate a range instead of a second list of IDs. Keep
+                -- ZREM for installations without the range command.
+                local removed = redis.pcall('zremrangebyrank', sources[i], 0, last - start)
+                if type(removed) ~= 'number' then
+                    redis.call('zrem', sources[i], unpack(ids, start, last))
+                end
+                if i == 2 then redis.call('hdel', leases, unpack(ids, start, last)) end
+                redis.call('rpush', notify, unpack(signals, 1, last - start + 1))
+            end
         end
     end
     return moved, ahead == 0
@@ -159,8 +184,10 @@ if not id then return nil end
 local notified = redis.call('llen', KEYS[6])
 if not KEYS[9] then redis.call('zcard', KEYS[4]) end
 redis.call('hlen', KEYS[5])
-redis.call('hlen', KEYS[3])
 local body = redis.call('hget', KEYS[2], id)
+-- HINCRBY validates attempts before the first write on the common path.
+-- Mirror repair or quarantine can write earlier and still need preflight.
+if not body or ARGV[3] == '1' then redis.call('hlen', KEYS[3]) end
 if not body then
     body = redis.call('hget', KEYS[7], id)
     if body then redis.call('hset', KEYS[2], id, body) end
