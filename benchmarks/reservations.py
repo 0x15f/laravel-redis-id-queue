@@ -14,13 +14,18 @@ def main():
     parser.add_argument('csv', type=Path)
     parser.add_argument('--horizon', type=Path)
     parser.add_argument('--baseline', type=Path)
-    parser.add_argument('--previous', type=Path, help='Source tree at 1cdf5da')
+    parser.add_argument('--previous', type=Path, help='Source tree for the selected reference')
+    parser.add_argument('--reference', choices=('1cdf5da', '497c9e1'), default='1cdf5da')
     parser.add_argument('--candidate', type=Path, default=due.bench.HERE.parent)
     parser.add_argument('--cpu', type=int, default=1)
     parser.add_argument('--jobs', type=int, default=60)
     parser.add_argument('--small', action='store_true', help='Retest 256-byte plain jobs in isolation')
+    parser.add_argument('--rotation', action='store_true', help='Use three cyclic orders instead of six permutations')
     args = parser.parse_args()
-    due.REFERENCES['previous'] = '6b809399f71b1bbe880c24d6fff99e5b30327eef2aa110e806883ac79f739045'
+    due.REFERENCES['previous'] = {
+        '1cdf5da': '6b809399f71b1bbe880c24d6fff99e5b30327eef2aa110e806883ac79f739045',
+        '497c9e1': '18e8096c5640910d2694d0a9abd9f2ac04cf0cc6e3cd8a6ac451693ba64a0b21',
+    }[args.reference]
     due.CASES = [
         ('horizon-id', False, 1, encrypted, kind, size)
         for kind, size in due.bench.CASES for encrypted in (False, True)

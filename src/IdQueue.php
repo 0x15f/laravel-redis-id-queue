@@ -164,7 +164,8 @@ final class IdQueue extends RedisQueue
         // Hooks may add objects, references, floats or nested metadata that
         // JSON normalizes. In those cases use the framework's JSON snapshot.
         foreach ($payload as $key => $value) {
-            if (\ReflectionReference::fromArrayElement($payload, $key)) {
+            // Horizon's array_merge can renumber top-level integer keys.
+            if (($topLevel && is_int($key)) || \ReflectionReference::fromArrayElement($payload, $key)) {
                 return false;
             }
             if ($value === null || is_string($value) || is_int($value) || is_bool($value)) {
@@ -193,8 +194,9 @@ final class IdQueue extends RedisQueue
         $value = $decoded;
         $decoded = null;
         if ($this->horizon) {
-            $prepared = new PendingPayload($value === null ? $json : '{}');
-            if ($value !== null) {
+            $reuseJson = $value !== null;
+            $prepared = new PendingPayload($reuseJson ? '{}' : $json);
+            if ($reuseJson) {
                 $prepared->decoded = $value;
             }
             $prepared->prepare($job);
@@ -217,7 +219,7 @@ final class IdQueue extends RedisQueue
         $publishFirst = $job !== null && ($this->config['dashboard_receipts'] ?? false);
         if ($this->horizon) {
             $snapshot = $this->lazyEvents ? EventJson::capture($value) : null;
-            $prepared = $snapshot?->pushed($value) ?? $prepared->materialize();
+            $prepared = $snapshot?->pushed($value) ?? $prepared->materialize($reuseJson ? $json : null);
             $event = new JobPending('{}');
             $event->payload = $snapshot?->dashboard($value, $this->getConnectionName(), $name, $body, $job === null)
                 ?? new DashboardPayload($prepared, $this->getConnectionName(), $name, $body, $job === null);

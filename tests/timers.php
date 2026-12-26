@@ -3,6 +3,8 @@
 declare(strict_types=1);
 
 use Illuminate\Support\Carbon;
+use Laravel\Horizon\Contracts\MetricsRepository;
+use Laravel\Horizon\Events\JobDeleted;
 use Laravel\Horizon\Events\JobReleased;
 use Laravel\Horizon\Events\JobReserved;
 use Laravel\Horizon\Stopwatch;
@@ -72,6 +74,56 @@ $old->delete();
 check(isset($watch->timers[$id]), 'Stale acknowledgement forgot a newer timer');
 $live->fire();
 check(! isset($watch->timers[$id]), 'Completed job retained timer');
+
+// Apply the same known times to the listener and to Horizon's two stock
+// updates. The random prefix keeps the counters and indexes isolated.
+$metrics = app(MetricsRepository::class);
+$redis = app('redis')->connection('horizon');
+$clock = new class extends Stopwatch {
+    public float $elapsed;
+
+    public function check($key): float
+    {
+        return $this->elapsed;
+    }
+};
+$listener = new \IdQueue\HorizonMetrics($metrics, $clock);
+$id = $q->push(new TimedJob);
+$job = $q->pop();
+$event = new JobDeleted($job, $job->getReservedJob());
+$keys = ['queue:timed', 'job:'.TimedJob::class, 'queue:reference', 'job:reference'];
+foreach ([[], ['throughput' => 3], ['runtime' => 23.5], ['throughput' => 5, 'runtime' => 3.25]] as $seed) {
+    foreach ($keys as $key) {
+        $redis->del($key);
+        foreach ($seed as $field => $value) {
+            $redis->hset($key, $field, $value);
+        }
+    }
+    $count = $seed['throughput'] ?? 0;
+    $mean = $seed['runtime'] ?? null;
+    foreach ([12.5, 0.0, 77.13] as $elapsed) {
+        $redis->del('measured_jobs', 'measured_queues');
+        $clock->start($id);
+        $clock->elapsed = $elapsed;
+        $listener->handle($event);
+        check(! isset($clock->timers[$id]), 'Updated metrics retained the timer');
+        check(in_array('timed', $metrics->measuredQueues(), true), 'Missing queue index after update');
+        check(in_array(TimedJob::class, $metrics->measuredJobs(), true), 'Missing job index after update');
+
+        $metrics->incrementQueue('reference', $elapsed);
+        $metrics->incrementJob('reference', $elapsed);
+        $mean = $mean === null ? $elapsed : ($count * $mean + $elapsed) / ($count + 1);
+        $count++;
+        foreach ([0, 1] as $i) {
+            $actual = $redis->hmget($keys[$i], ['throughput', 'runtime']);
+            check($actual === $redis->hmget($keys[$i + 2], ['throughput', 'runtime']), 'Metric differs from Horizon');
+            [$throughput, $runtime] = array_values($actual);
+            check((int) $throughput === $count && abs((float) $runtime - $mean) < 1e-8, 'Wrong running average');
+        }
+    }
+}
+$job->fire();
+echo "Horizon metric values and measured index recovery passed\n";
 
 // A legacy push must not affect tags on a later raw retry in the same process.
 final class TaggedLegacyJob

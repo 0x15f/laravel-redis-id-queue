@@ -161,6 +161,9 @@ for i = 1, restore and 1 or #KEYS do
             if ARGV[2] == '' then
                 redis.call('hset', key, 'status', 'reserved', 'iq_attempts', attempt,
                     'updated_at', ARGV[1], 'reserved_at', ARGV[1])
+            elseif fields[2] == attempt then
+                -- A release or migration usually retains the attempt number.
+                redis.call('hset', key, 'status', 'pending', 'updated_at', ARGV[1], 'delay', ARGV[2])
             else
                 redis.call('hset', key, 'status', 'pending', 'iq_attempts', attempt,
                     'updated_at', ARGV[1], 'delay', ARGV[2])
@@ -304,9 +307,12 @@ if failed then
     redis.call('zrem', KEYS[6], ARGV[1])
     redis.call('hset', KEYS[1], 'status', 'failed', 'failed_at', ARGV[2],
         'exception', ARGV[7], 'context', ARGV[8], 'iq_attempts', ARGV[3])
+elseif status ~= 'completed' and fields[2] == ARGV[3] then
+    -- Reservation already stored this attempt. Avoid replicating it again.
+    redis.call('hset', KEYS[1], 'status', 'completed', 'completed_at', ARGV[2])
 elseif status ~= 'completed' then
     redis.call('hset', KEYS[1], 'status', 'completed', 'completed_at', ARGV[2], 'iq_attempts', ARGV[3])
-else
+elseif fields[2] ~= ARGV[3] then
     redis.call('hset', KEYS[1], 'iq_attempts', ARGV[3])
 end
 redis.call('expireat', KEYS[1], ARGV[4])

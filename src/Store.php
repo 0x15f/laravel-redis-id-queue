@@ -334,11 +334,13 @@ LUA, 2, $this->base.':leases', $this->base.':bodies', $id, $token, $backup);
 if redis.call('hget', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
 redis.call('hlen', KEYS[3])
 redis.call('hlen', KEYS[4])
-redis.call('hlen', KEYS[5])
+-- Producers and consumers may disagree about mirroring during rollout.
+-- Reuse the type check to skip work only when the hash is empty.
+local mirrored = redis.call('hlen', KEYS[5]) > 0
 if ARGV[3] then
     if not redis.call('zscore', KEYS[2], ARGV[1]) then return 0 end
     redis.call('zcard', KEYS[7])
-    local body = redis.call('hget', KEYS[3], ARGV[1]) or redis.call('hget', KEYS[5], ARGV[1])
+    local body = redis.call('hget', KEYS[3], ARGV[1]) or (mirrored and redis.call('hget', KEYS[5], ARGV[1]))
     if not body then return -1 end
     redis.call('hset', KEYS[6], ARGV[1], ARGV[3] .. body)
     redis.call('zadd', KEYS[7], ARGV[4], ARGV[1])
@@ -347,7 +349,7 @@ if redis.call('zrem', KEYS[2], ARGV[1]) == 0 then return 0 end
 redis.call('hdel', KEYS[1], ARGV[1])
 redis.call('hdel', KEYS[3], ARGV[1])
 redis.call('hdel', KEYS[4], ARGV[1])
-redis.call('hdel', KEYS[5], ARGV[1])
+if mirrored then redis.call('hdel', KEYS[5], ARGV[1]) end
 return 1
 LUA, count($keys), ...$keys, ...$args);
 

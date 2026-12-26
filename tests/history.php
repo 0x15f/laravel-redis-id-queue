@@ -116,6 +116,31 @@ verify($tags->monitored($watch) === [], 'Expected an empty monitoring set after 
 $tags->monitor('history:probe');
 $probe = new HistoryProbe;
 
+// Do not rely on the reservation event having reached the dashboard.
+// A release or completion must still replace a stale or absent counter.
+foreach ([null, '0', '1'] as $previous) {
+    $id = $q->push($probe);
+    $reserved = $q->pop();
+    if ($previous === null) {
+        $r->hdel($id, 'iq_attempts');
+    } else {
+        $r->hset($id, 'iq_attempts', $previous);
+    }
+    $reserved->release(0);
+    verify($r->hget($id, 'iq_attempts') === '1' && $r->hget($id, 'status') === 'pending',
+        'Release missed the current attempt');
+    $retried = $q->pop();
+    verify($retried->attempts() === 2, 'Retry did not increment the attempt');
+    if ($previous === null) {
+        $r->hdel($id, 'iq_attempts');
+    } elseif ($previous === '0') {
+        $r->hset($id, 'iq_attempts', '1');
+    }
+    $retried->fire();
+    verify($r->hget($id, 'iq_attempts') === '2' && $r->hget($id, 'status') === 'completed'
+        && is_numeric($r->zscore('monitored_jobs', $id)), 'Completion lost the retry attempt or index');
+}
+
 // Check restoration offsets on all three completion paths. A hash may
 // have lost one field even if the status and dispatch timestamp remain.
 foreach (['id', 'payload'] as $missing) {

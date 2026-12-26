@@ -73,7 +73,7 @@ def run(args):
     with TemporaryDirectory() as tmp, args.raw.open('x') as out:
         sources = zip(REFERENCES, (args.release, args.prior, args.current), strict=True)
         copies = {v: prepare(src, Path(tmp) / v, REFERENCES[v]) for v, src in sources}
-        copies[PACKED] = copies['1cdf5da']
+        copies[PACKED] = copies[next(reversed(REFERENCES))]
         for kind, size, encrypted, repeat, version in plan():
             script, digest = copies[version]
             env.update(BENCH_PACK=str(int(version == PACKED)), BENCH_ENCRYPTED=str(int(encrypted)))
@@ -95,7 +95,7 @@ def summarize(args):
     with args.raw.open() as f:
         for case, row in zip(plan(), map(json.loads, f), strict=True):
             version = row['version']
-            source = REFERENCES['1cdf5da' if version == PACKED else version]
+            source = REFERENCES[next(reversed(REFERENCES)) if version == PACKED else version]
             if (tuple(row[k] for k in fields) != case or row['n'] != JOBS or row['source_sha256'] != source
                     or row['compressed'] != (0 if row['size'] == 256 else JOBS) or row['codec'] != 'zstd'
                     or row['mode'] != 'horizon-id' or row['transport'] != 'phpredis'
@@ -139,7 +139,17 @@ if __name__ == '__main__':
     parser.add_argument('--primary-id')
     parser.add_argument('--replica-id')
     parser.add_argument('--cpu', type=int, default=2)
+    parser.add_argument('--candidate-sha256', help='Compare this fingerprint against v0.3.0 and 497c9e1')
     args = parser.parse_args()
+    if args.candidate_sha256 is not None:
+        if len(args.candidate_sha256) != 64 or any(c not in '0123456789abcdef' for c in args.candidate_sha256):
+            parser.error('Expected a lowercase SHA-256 fingerprint')
+        REFERENCES = {
+            'v0.3.0': REFERENCES['v0.3.0'],
+            '497c9e1': '18e8096c5640910d2694d0a9abd9f2ac04cf0cc6e3cd8a6ac451693ba64a0b21',
+            'candidate': args.candidate_sha256,
+        }
+        PACKED = 'candidate-IQ3'
     if args.horizon:
         if not all((args.release, args.prior, args.current, args.primary_id, args.replica_id)):
             parser.error('Provide all three sources and both disposable run IDs')

@@ -34,8 +34,11 @@ CASES = [
 ]
 
 
-def plan():
+def plan(rotation=False):
     for repeat, versions in enumerate(itertools.permutations(VERSIONS), 1):
+        # ABC, BCA and CAB place every build in each position exactly once.
+        if rotation and repeat not in (1, 4, 5):
+            continue
         for client in ('phpredis', 'predis'):
             for case in CASES:
                 for label in versions:
@@ -56,7 +59,7 @@ def run(args):
                 raise ValueError('Wrong source tree for '+label)
             subprocess.run(['patch', '--batch', '-p0', '-i', bench.HERE / 'due.patch'], cwd=script.parent, check=True)
             copies[label] = script, digest
-        for repeat, client, case, label in plan():
+        for repeat, client, case, label in plan(getattr(args, 'rotation', False)):
             mode, retry, batch, encrypted, kind, size = case
             script, digest = copies[label]
             env.update(BENCH_REDIS_ID=run_id, REDIS_CLIENT=client, BENCH_DRIVER=mode, BENCH_BATCH=str(batch),
@@ -77,7 +80,7 @@ def summarize(args, include_worker=False):
     worker_metrics = ('worker_php_us', 'worker_redis_us', 'worker_extra_B', 'worker_jobs_s') if include_worker else ()
     groups, hashes, setups = {}, {label: set() for label in VERSIONS}, set()
     with args.raw.open() as f:
-        for expected, row in zip(plan(), map(json.loads, f), strict=True):
+        for expected, row in zip(plan(getattr(args, 'rotation', False)), map(json.loads, f), strict=True):
             case = tuple(row[key] for key in FIELDS)
             key = row['repeat'], row['transport'], case, row['variant']
             if (key != expected or row['monitored'] or row['codec'] != 'zstd'

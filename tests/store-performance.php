@@ -62,6 +62,18 @@ foreach ($client === 'predis' ? [true, false] : [true] as $exceptions) {
         verify($store->poll('numeric', 60, 30, 1, true) === ['0', 'zero', 0], 'Numeric ID mistaken for migration');
         verify($store->ack('0', 'numeric'), 'Numeric ID not acknowledged');
 
+        // During rollout, the worker setting alone cannot tell us whether
+        // the producer stored a second copy. Preserve unrelated mirrors.
+        $plain = new Store($redis, $base);
+        $store->push('legacy-copy', 'keep until ack', 0, null);
+        $plain->push('no-copy', 'plain body', 0, null);
+        verify($plain->reserve('m', 60)[0] === 'legacy-copy' && $plain->reserve('p', 60)[0] === 'no-copy',
+            'Unexpected mixed reservation order');
+        verify($plain->ack('no-copy', 'p') && (int) $redis->hlen("$base:mirror") === 1, 'Removed unrelated mirror');
+        $redis->hdel("$base:bodies", 'legacy-copy');
+        verify($plain->ack('legacy-copy', 'm', "header\n", 60) && ! $redis->exists("$base:mirror")
+            && $redis->hget("$base:receipts", 'legacy-copy') === "header\nkeep until ack", 'Lost mirror on rollout');
+
         $store->push('first', 'first due', 0, 30);
         $store->push('second', 'second due', 0, 30);
         $redis->set($base.':notify', 'not a list');

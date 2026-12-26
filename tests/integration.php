@@ -404,13 +404,14 @@ final class TaggedProbe extends CompressionProbe
 }
 
 $prepared = [];
+$expectedTags = ['hook:1', 'équipe:42'];
 $app['events']->listen([
     \Laravel\Horizon\Events\JobPending::class,
     \Laravel\Horizon\Events\JobPushed::class,
-], function ($event) use (&$prepared) {
+], function ($event) use (&$prepared, &$expectedTags) {
     $body = $event->payload;
     check(json_encode($body->decoded) === $body->value, 'Prepared Horizon JSON missing or changed');
-    check($body->tags() === ['hook:1', 'équipe:42'], 'Prepared tags were lost or reordered');
+    check($body->tags() === $expectedTags, 'Prepared tags were lost or reordered');
     if ($event instanceof \Laravel\Horizon\Events\JobPushed) {
         check($body::class === \Laravel\Horizon\JobPayload::class, 'Internal payload escaped the producer');
         $copy = clone $body;
@@ -433,5 +434,48 @@ check(TaggedProbe::$tagCalls === 1 && count($prepared) === 4, 'Raw retry repeate
 check(! $prepared[2]->isSilenced() && $prepared[2]->value === $prepared[3]->value, 'Raw retry event mismatch');
 $queue->pop()->delete();
 drained($queue, $redis, $queue->getQueue(null));
+
+// Both eager events must match a fresh Horizon encode byte for byte. An
+// ASCII command can acquire Unicode tags, and hooks can replace existing keys.
+$ascii = str_repeat("item/\"quoted\"\\\0\n", 1024);
+foreach ([
+    [new TaggedProbe($ascii), ['extra' => 'ascii']],
+    [new EncryptedProbe($ascii), []],
+    [new TaggedProbe(str_repeat("café/😀", 1024)), []],
+    [new TaggedProbe($ascii), ['type' => 'hook', 'silenced' => false, 'pushedAt' => 'stale']],
+    [new TaggedProbe($ascii), [42 => 'numeric']],
+] as [$probe, $hook]) {
+    $prepared = [];
+    $expectedTags = $probe instanceof TaggedProbe ? ['équipe:42'] : [];
+    $id = $queue->push($probe);
+    check(count($prepared) === 2 && $prepared[0]->value === $prepared[1]->value, 'Eager events disagree');
+    $record = payload($prepared[0]->value);
+    check($record['type'] === 'job' && $record['pushedAt'] !== 'stale' && $record['id'] === $id,
+        'Horizon metadata did not replace hook values');
+    $job = $queue->pop();
+    check($job->payload() === $record, 'Prepared event and stored job differ');
+    $job->delete();
+}
+
+// The deferred callback retains only the original framework JSON. Read a
+// noncanonical raw retry as well, without carrying its whitespace into events.
+$hook = $prepared = [];
+config([
+    'database.connections.deferred' => ['driver' => 'sqlite', 'database' => ':memory:'],
+    'queue.connections.deferred' => ['after_commit' => true] + config('queue.connections.horizon-id-zstd'),
+]);
+$db = app('db')->connection('deferred');
+$deferred = $manager->connection('deferred');
+$db->beginTransaction();
+$deferred->push(new TaggedProbe($ascii));
+check(! $prepared && $deferred->size() === 0, 'Deferred events ran before commit');
+$db->commit();
+check(count($prepared) === 2, 'Deferred enqueue did not emit both events');
+$raw = $deferred->pop();
+$raw->delete();
+$deferred->pushRaw("  ".$raw->getRawBody()."\n");
+check(count($prepared) === 4, 'Missing raw retry events');
+$deferred->pop()->delete();
+drained($deferred, $redis, $deferred->getQueue(null));
 
 echo "PASS $checks checks\n";
