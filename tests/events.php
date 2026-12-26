@@ -5,6 +5,10 @@ declare(strict_types=1);
 use IdQueue\DashboardPayload;
 use IdQueue\EventJson;
 use Illuminate\Contracts\Queue\ShouldBeEncrypted;
+use Illuminate\Queue\Events\JobQueued;
+use Illuminate\Queue\Events\JobQueueing;
+use Illuminate\Queue\InvalidPayloadException;
+use Illuminate\Queue\Queue;
 use Laravel\Horizon\Events\JobDeleted;
 use Laravel\Horizon\Events\JobPending;
 use Laravel\Horizon\Events\JobPushed;
@@ -149,6 +153,9 @@ $seen = [];
 $app['events']->listen([
     JobPending::class, JobPushed::class, JobReserved::class, JobDeleted::class, JobReleased::class, JobsMigrated::class,
 ], function ($event) use (&$seen) {
+    if ($event->connectionName !== 'probe') {
+        return;
+    }
     $payload = $event instanceof JobsMigrated ? $event->payloads->sole() : $event->payload;
     $flags = $event instanceof JobPushed || $event instanceof JobPending ? 0 : JSON_UNESCAPED_UNICODE;
     verify($payload::class === ($event instanceof JobPushed ? JobPayload::class : DashboardPayload::class), 'Payload class');
@@ -194,4 +201,75 @@ verify($claimed->getJobId() === $original && $actual->getJobId() === $next && $o
 $claimed->fire();
 $actual->fire();
 verify(EventProbe::$handled === 4 && $q->size() === 0, 'Competing worker lost a job');
+
+// Laravel keeps Unicode literal. Horizon prepares a second JSON string with
+// default escaping, even when the same encrypted command appears in both.
+Queue::createPayloadUsing(static function () use (&$hook) {
+    return $hook;
+});
+$app['events']->listen([JobQueueing::class, JobPending::class, JobPushed::class, JobQueued::class],
+    static function ($event) use (&$dispatch) {
+        $dispatch[] = [$event::class, $event->payload];
+    });
+foreach (['eager' => false, 'lazy' => true] as $name => $lazy) {
+    config(["queue.connections.$name" => ['lazy_events' => $lazy, 'queue' => $name] + config('queue.connections.probe')]);
+    $queue = app('queue')->connection($name);
+    foreach ([[], ['shop' => "café/東京😀\u{2028}"], ['first' => ['command' => ''], 'last' => ['command' => null]],
+        ['command' => ''], ['type' => 'hook', 'tags' => ['old']]] as $hook) {
+        $dispatch = [];
+        $probe = new SecretEventProbe(sample());
+        $id = $queue->push($probe);
+        verify(array_column($dispatch, 0) === [JobQueueing::class, JobPending::class, JobPushed::class, JobQueued::class],
+            'Dispatch event order changed');
+        $raw = $dispatch[0][1];
+        $laravel = json_decode($raw, true, flags: JSON_THROW_ON_ERROR);
+        verify($raw === json_encode($laravel, JSON_UNESCAPED_UNICODE) && $dispatch[3][1] === $raw,
+            'Laravel dispatch bytes changed');
+        verify($laravel['id'] === $id && array_intersect_key($laravel, $hook) === $hook,
+            'Payload hook lost metadata');
+        $command = $laravel['data']['command'];
+        verify(strlen($command) >= 16384 && app('encrypter')->decrypt($command) === serialize($probe),
+            'Large encrypted dispatch changed');
+        $pending = $dispatch[1][1];
+        $expected = array_merge($laravel, [
+            'type' => 'job', 'tags' => array_merge($laravel['tags'] ?? [], $probe->tags()),
+            'silenced' => false, 'pushedAt' => $pending->decoded['pushedAt'],
+        ]);
+        foreach ([$pending, $dispatch[2][1]] as $payload) {
+            verify($payload->decoded === $expected && $payload->value === json_encode($expected),
+                'Prepared Horizon dispatch bytes changed');
+        }
+        $queue->pop()->fire();
+    }
+
+    // A second command slot can make a splice ambiguous. An object supplied
+    // by a hook must still be serialized exactly once, even on fallback.
+    $dispatch = [];
+    $meta = new class implements JsonSerializable
+    {
+        public int $calls = 0;
+
+        public function jsonSerialize(): int
+        {
+            return ++$this->calls;
+        }
+    };
+    $hook = ['command' => '', 'meta' => $meta];
+    $queue->push(new SecretEventProbe(sample()));
+    verify($meta->calls === 1 && $dispatch[1][1]->decoded['meta'] === 1, 'Hook object was serialized twice');
+    $queue->pop()->fire();
+
+    $dispatch = [];
+    $hook = ['shop' => "bad\xff"];
+    try {
+        $queue->push(new SecretEventProbe(sample()));
+        throw new RuntimeException('Invalid hook metadata accepted');
+    } catch (InvalidPayloadException $error) {
+        verify($error->value['shop'] === $hook['shop'] && str_contains($error->getMessage(), 'Error ('.JSON_ERROR_UTF8.')'),
+            'Invalid payload error lost its context');
+    }
+    verify($dispatch === [] && $queue->size() === 0, 'Invalid metadata reached a listener or the queue');
+}
+Queue::createPayloadUsing(null);
+verify(EventProbe::$handled === 16, 'Dispatch probes did not run');
 echo 'PASS '.getenv('REDIS_CLIENT')." Horizon event metadata, snapshots, release, migration and delivery\n";

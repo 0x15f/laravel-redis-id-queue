@@ -35,7 +35,7 @@ Encrypted compression adds CPU work on dispatch, reservation and dashboard reads
 
 **Short jobs** can save a Redis round trip by [writing metrics with completion](docs/InlineMetrics.md), including jobs without tags. This samples the job timer before the dashboard write. Leave it off if your alerts or worker scaling depend on the existing runtime measurements.
 
-See [PHP attributes and magic getters](docs/Attributes.md), [dispatch costs](docs/DispatchCost.md) and [successful jobs and replication](docs/Success.md) for other workloads. The [migration benchmarks](docs/Reservations.md), [compression thresholds](docs/Thresholds.md) and [validation report](docs/Validation.md) cover delayed jobs, small payloads and failover.
+See [dispatch event encoding](docs/DispatchJson.md), [PHP attributes and magic getters](docs/Attributes.md), [dispatch costs](docs/DispatchCost.md) and [successful jobs and replication](docs/Success.md) for other workloads. The [migration benchmarks](docs/Reservations.md), [compression thresholds](docs/Thresholds.md) and [validation report](docs/Validation.md) cover delayed jobs, small payloads and failover.
 
 ## Requirements
 

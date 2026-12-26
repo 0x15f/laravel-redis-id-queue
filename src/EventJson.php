@@ -32,9 +32,10 @@ final class EventJson
      * encrypted command often consists entirely of JSON-safe ASCII. In
      * that case encode just the metadata and copy the command into place.
      */
-    public static function encode(#[\SensitiveParameter] array $data): string
+    public static function encode(#[\SensitiveParameter] array $data, bool $throw = true): string|false
     {
-        $flags = JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR;
+        // Dispatch needs json_last_error() to construct Laravel's InvalidPayloadException.
+        $flags = JSON_UNESCAPED_UNICODE | ($throw ? JSON_THROW_ON_ERROR : 0);
         $command = $data['data']['command'] ?? null;
         if (is_string($command) && strlen($command) >= 16384 && ! str_starts_with($command, 'O:')
             && is_array($data['data'])
@@ -45,6 +46,9 @@ final class EventJson
             && strspn($command, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+=') === strlen($command)) {
             $data['data']['command'] = '';
             $metadata = json_encode($data, $flags);
+            if ($metadata === false) {
+                return false;
+            }
             $marker = '"command":""';
             $start = strpos($metadata, $marker);
             if ($start !== false && strpos($metadata, $marker, $start + 1) === false) {

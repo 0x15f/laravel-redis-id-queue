@@ -34,7 +34,7 @@ final class PendingPayload extends JobPayload
         // Laravel uses JSON_UNESCAPED_UNICODE and Horizon uses default flags.
         // ASCII JSON is identical under both. Replace only the closing brace
         // so a large command never needs a second pass through json_encode.
-        if ($original !== null && $this->appended && preg_match('/[\x80-\xff]/', $original) === 0) {
+        if ($original !== null && $this->appended && self::ascii($original)) {
             $suffix = json_encode($this->appended);
             $payload->value = $suffix === false ? false : substr_replace($original, ','.substr($suffix, 1), -1);
         } else {
@@ -42,5 +42,21 @@ final class PendingPayload extends JobPayload
         }
 
         return $payload;
+    }
+
+    private static function ascii(string $json): bool
+    {
+        // A non-ASCII field near the start rules out reuse immediately.
+        // Check a bounded prefix before walking a large multilingual job.
+        if (preg_match('/[\x80-\xff]/', substr($json, 0, 1024)) !== 0) {
+            return false;
+        }
+
+        // For valid UTF-8, bytes and code points agree only for ASCII.
+        // Native mbstring can count a validated string in blocks. Avoid
+        // the cost of the userland polyfill when the extension is absent.
+        return extension_loaded('mbstring')
+            ? mb_check_encoding($json, 'UTF-8') && mb_strlen($json, 'UTF-8') === strlen($json)
+            : preg_match('/[\x80-\xff]/', $json) === 0;
     }
 }

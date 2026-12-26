@@ -214,14 +214,20 @@ final class IdQueue extends RedisQueue
             // large commands only when JSON would round-trip it unchanged.
             $value = $this->createPayloadArray($job, $key, $data);
             $value['delay'] = isset($delay) ? $this->secondsUntil($delay) : null;
-            $json = json_encode($value, JSON_UNESCAPED_UNICODE);
+            // Only scalar metadata can safely pass through the splice path.
+            // In particular, never invoke a hook's JsonSerializable object twice.
+            $command = is_array($value['data'] ?? null) ? ($value['data']['command'] ?? null) : null;
+            $reuse = is_string($command) && strlen($command) >= 16384 && ! str_starts_with($command, 'O:')
+                ? self::canReusePayload($value) : null;
+            unset($command);
+            $json = $reuse ? EventJson::encode($value, throw: false) : json_encode($value, JSON_UNESCAPED_UNICODE);
             if ($json === false) {
                 throw new InvalidPayloadException(sprintf(
                     'Unable to JSON encode payload for job [%s] on queue [%s]. Error (%d): %s',
                     $value['displayName'] ?? 'unknown', $key, json_last_error(), json_last_error_msg()
                 ), $value);
             }
-            if (strlen($json) >= 4096 && self::canReusePayload($value)) {
+            if (strlen($json) >= 4096 && ($reuse ?? self::canReusePayload($value))) {
                 $decoded = $value;
             }
             unset($value);
