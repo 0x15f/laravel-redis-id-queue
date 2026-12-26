@@ -108,7 +108,7 @@ final class DashboardRepository extends RedisJobRepository
         if (! $this->keepTimestamps($connection, $payload, $config)) {
             $flags |= 2;
         }
-        $stored = Script::runArgs($redis, <<<'LUA'
+        $script = <<<'LUA'
 local length = tonumber(ARGV[1])
 local id = length and string.sub(KEYS[1], #KEYS[1] - length + 1) or string.sub(ARGV[1], 2)
 local flags = tonumber(ARGV[9]) -- bit 0: receipts, bit 1: omit raw timestamps
@@ -133,10 +133,15 @@ redis.call('hset', KEYS[1], 'id', id, 'connection', ARGV[3], 'queue', ARGV[4],
     'name', ARGV[5], 'status', 'pending', 'payload', ARGV[6], 'iq_attempts', ARGV[7],
     'iq_pushed', ARGV[10], unpack(times))
 return redis.call('expireat', KEYS[1], ARGV[8])
-LUA, count($keys), array_merge($keys, [self::idArgument($redis, $keys[0]), $this->timestamp(),
+LUA;
+        $args = [self::idArgument($redis, $keys[0]), $this->timestamp(),
             $connection, $queue, $payload->displayName(), $this->frame($connection, $payload),
             $payload->decoded['attempts'] ?? 0, $this->expires($this->pendingJobExpires),
-            $flags, $payload->decoded['pushedAt'] ?? '']));
+            $flags, $payload->decoded['pushedAt'] ?? ''];
+        if ($payload instanceof DashboardPayload && InlinePush::stage($payload, $redis, $script, $keys, $args)) {
+            return;
+        }
+        $stored = Script::runArgs($redis, $script, count($keys), array_merge($keys, $args));
         // Only standalone queues using Horizon's named Redis connection can
         // copy the pending frame. Bound the work performed inside Redis Lua.
         if ($stored && $payload instanceof DashboardPayload && $config->get('id-queue.reuse_pending') === true

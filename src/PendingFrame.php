@@ -45,7 +45,7 @@ final class PendingFrame
      * Both clients would otherwise prepend the queue prefix to the Horizon
      * key. Qualify every key explicitly without changing any client options.
      */
-    public static function push(Connection $connection, string $script, array $keys, string $source, array $args): int
+    public static function push(Connection $connection, string $script, array $keys, string|array $source, array $args): int
     {
         $prefix = self::prefix($connection);
         if ($prefix === null) {
@@ -55,7 +55,11 @@ final class PendingFrame
         foreach ($keys as $index => $key) {
             $keys[$index] = $prefix.$key;
         }
-        $keys[] = $source;
+        if (is_array($source)) {
+            array_push($keys, ...$source);
+        } else {
+            $keys[] = $source;
+        }
         $client = $connection->client();
         $arguments = [count($keys), ...$keys, ...$args];
 

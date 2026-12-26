@@ -42,6 +42,7 @@ for client in phpredis predis; do
     REDIS_CLIENT="$client" php tests/integration.php "$horizon"
     REDIS_CLIENT="$client" php tests/dashboard.php "$horizon"
     REDIS_CLIENT="$client" php tests/timers.php "$horizon" --inline
+    REDIS_CLIENT="$client" php tests/inline-push.php "$horizon"
     for test in events rollout migration encrypted transparent history pending-frame timers deduplication recovery receipts store-performance transition-safety stale-failure; do
         REDIS_CLIENT="$client" php "tests/$test.php" "$horizon"
     done

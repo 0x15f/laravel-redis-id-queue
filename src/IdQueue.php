@@ -50,6 +50,13 @@ final class IdQueue extends RedisQueue
     private Codec $codec;
     private bool $horizon;
     private bool $lazyEvents;
+    private bool $inlinePush = false;
+
+    /** @internal */
+    public function enableInlinePush(): void
+    {
+        $this->inlinePush = true;
+    }
 
     public function setConfig(array $config)
     {
@@ -305,6 +312,7 @@ final class IdQueue extends RedisQueue
         // to the route must not split an enqueue across queues.
         $name = $this->name($queue);
         $source = null;
+        $inline = null;
         $publishFirst = $job !== null && ($this->config['dashboard_receipts'] ?? false);
         if ($this->horizon) {
             $snapshot = $this->lazyEvents ? EventJson::capture($value) : null;
@@ -314,14 +322,20 @@ final class IdQueue extends RedisQueue
                 ?? new DashboardPayload($prepared, $this->getConnectionName(), $name, $body, $job === null);
             if (! $publishFirst) {
                 $pending = $event->payload;
-                $this->event($name, $event);
+                if ($this->inlinePush && $delay === null && is_object($job)
+                    && strlen($body) <= 1048576 && $this->connection === config('horizon.use', 'default')
+                    && InlinePush::eligible($this->container)) {
+                    $inline = InlinePush::capture($pending, fn () => $this->event($name, $event));
+                } else {
+                    $this->event($name, $event);
+                }
                 $source = $pending->pendingKey();
             }
         }
 
         $this->resolvedStore($name)->push(
             self::identifier(), $body, (int) ($value['attempts'] ?? 0),
-            $delay === null ? null : $this->availableAt($delay), $source
+            $delay === null ? null : $this->availableAt($delay), $source, $inline
         );
 
         if ($this->horizon) {

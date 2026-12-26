@@ -13,6 +13,8 @@ return [
     'exclude_encrypted' => [],
     'lazy_events' => env('ID_QUEUE_LAZY_EVENTS', false),
     'reuse_pending' => env('ID_QUEUE_REUSE_PENDING', false),
+    // Send one frame for eligible immediate Horizon and queue writes.
+    'inline_push' => env('ID_QUEUE_INLINE_PUSH', false),
     'mirror_bodies' => env('ID_QUEUE_MIRROR_BODIES', false),
     'sparse_attempts' => env('ID_QUEUE_SPARSE_ATTEMPTS', false),
     'notify' => env('ID_QUEUE_NOTIFY', true),

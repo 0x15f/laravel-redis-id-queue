@@ -35,6 +35,8 @@ Encrypted compression adds CPU work on dispatch, reservation and dashboard reads
 
 **Short jobs** can save a Redis round trip by [writing metrics with completion](docs/InlineMetrics.md), including jobs without tags. This samples the job timer before the dashboard write. Leave it off if your alerts or worker scaling depend on the existing runtime measurements.
 
+**Long-lived producers** can [send the job body once](docs/InlinePush.md) when the queue and compact Horizon history share a standalone Redis database. Redis still stores two copies. The first push on each Horizon client needs an extra write, so measure short requests separately. Leave this off for dynamic database routing.
+
 See [dispatch event encoding](docs/DispatchJson.md), [PHP attributes and magic getters](docs/Attributes.md), [dispatch costs](docs/DispatchCost.md) and [successful jobs and replication](docs/Success.md) for other workloads. The [migration benchmarks](docs/Reservations.md), [compression thresholds](docs/Thresholds.md) and [validation report](docs/Validation.md) cover delayed jobs, small payloads and failover.
 
 ## Requirements
@@ -111,6 +113,7 @@ Publish the optional config file with `php artisan vendor:publish --tag=id-queue
 | `ID_QUEUE_SPARSE_ATTEMPTS` | `false` | [Allocate attempt counters on first reservation](docs/Counters.md) for new jobs |
 | `ID_QUEUE_NOTIFY` | `true` | Send Redis wake-ups. [Disable only when every worker polls](docs/Notifications.md) with `block_for=null` |
 | `ID_QUEUE_REUSE_PENDING` | `false` | [Copy the pending payload inside standalone Redis](OPERATIONS.md#reuse-a-pending-horizon-payload) to reduce dispatch traffic. Requires a shared connection and extra Redis CPU |
+| `ID_QUEUE_INLINE_PUSH` | `false` | [Write pending history and immediately queue a job in one script](docs/InlinePush.md). Requires a stable, shared standalone database and the standard Horizon listener |
 | `ID_QUEUE_DASHBOARD_RECEIPTS` | `false` | [Recover interrupted Horizon updates](OPERATIONS.md#recover-interrupted-horizon-updates). Requires a scheduled repair task |
 
 For individual connections, the [manual drivers](docs/Migration.md#manual-configuration) still work without global activation. The serialized queue envelope must fit in 32 MiB before compression.

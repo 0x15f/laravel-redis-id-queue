@@ -89,7 +89,8 @@ end
 return 1
 LUA;
 
-    public function push(string $id, string $body, int $attempts, ?int $availableAt, ?string $source = null): void
+    public function push(string $id, string $body, int $attempts, ?int $availableAt,
+        ?string $source = null, ?InlinePush $inline = null): void
     {
         $keys = [$this->base.':bodies', $this->base.':attempts',
             $availableAt === null ? $this->base : $this->base.':delayed', $this->base.':notify',
@@ -97,7 +98,9 @@ LUA;
         $initial = $this->sparseAttempts && $attempts === 0 ? '' : $attempts;
         $flags = (int) $this->mirrorBodies | ($this->notify ? 0 : 2);
         $added = -1;
-        if ($source !== null) {
+        if ($inline !== null) {
+            $added = $inline->insert($this->redis, self::PUSH, $keys, $id, $body, $initial, $flags);
+        } elseif ($source !== null) {
             $added = PendingFrame::push($this->redis, self::PUSH, $keys, $source, [
                 $id, sha1($body), $initial, (string) $availableAt, $flags, strlen($body),
             ]);

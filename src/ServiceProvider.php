@@ -99,6 +99,9 @@ final class ServiceProvider extends Provider
         if (! is_bool(config('id-queue.inline_metrics', false))) {
             throw new InvalidArgumentException('ID_QUEUE_INLINE_METRICS must be true or false.');
         }
+        if (! is_bool(config('id-queue.inline_push', false))) {
+            throw new InvalidArgumentException('ID_QUEUE_INLINE_PUSH must be true or false.');
+        }
 
         if (class_exists(\Laravel\Horizon\Repositories\RedisJobRepository::class)) {
             $this->app->bind(\Laravel\Horizon\Listeners\MarshalFailedEvent::class, HorizonFailure::class);
@@ -200,6 +203,11 @@ final class ServiceProvider extends Provider
                         $config['retry_after'] ?? 90, $config['block_for'] ?? null,
                         $config['after_commit'] ?? false, $config['migration_batch_size'] ?? 100,
                     );
+                    if (config('id-queue.inline_push', false) === true
+                        && $config['driver'] === 'horizon-id' && config('id-queue.dashboard') === true
+                        && ! Framework::isCluster($transport)) {
+                        $queue->enableInlinePush();
+                    }
                     $queue->setConfig($config);
 
                     return $queue;

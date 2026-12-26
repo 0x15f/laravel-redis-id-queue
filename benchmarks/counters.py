@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import subprocess
 import sys
 from collections import defaultdict
@@ -80,8 +81,16 @@ DISPATCH_JSON = {
 }
 DISPATCH_JSON['previous-both'] = DISPATCH_JSON['previous']
 DISPATCH_JSON['current-both'] = DISPATCH_JSON['current']
+INLINE_PUSH = {
+    'v0.3.0': SOURCES['v0.3.0'],
+    'previous': DISPATCH_JSON['current'],
+    'current': 'dffb6d43a5741063a9162ea768102be6f1886ee9368a811b4410a09c92be7429',
+}
+INLINE_PUSH['previous-both'] = INLINE_PUSH['previous']
+INLINE_PUSH['current-both'] = INLINE_PUSH['current']
 TAGLESS_CASE = ('catalog', 4096, 85, False)
 LARGE_TAGLESS_CASES = [('catalog', 65536, 60, False), ('mixed', 262144, 20, False)]
+PUSH_TAGLESS_CASE = ('catalog', 65536, 45, False)
 HISTORY_CASES = [
     ('catalog', 256, 150, False),
     ('catalog', 4096, 100, False),
@@ -96,7 +105,9 @@ def plan(args):
     cases = HISTORY_CASES if args.sources is not SOURCES else [(*case, False) for case in CASES]
     if args.completion:
         cases = [*cases, TAGLESS_CASE]
-    if args.dispatch_json:
+    if args.inline_push:
+        cases = [*cases, PUSH_TAGLESS_CASE]
+    elif args.dispatch_json:
         cases = [*cases, ('catalog', 65536, 40, False), *LARGE_TAGLESS_CASES]
     if args.notifications or args.metadata or args.dispatch_cost:
         versions = tuple(args.sources)
@@ -132,7 +143,7 @@ def prepare(source, target, version, sources):
             if php.count(hook) != 1:
                 raise ValueError('Expected one queue configuration')
             php = php.replace(hook, hook + " 'notify' => getenv('BENCH_QUIET') !== '1',")
-        if sources in (METADATA, DISPATCH, ATTRIBUTES, COMPLETION, METRICS, DISPATCH_JSON):
+        if sources in (METADATA, DISPATCH, ATTRIBUTES, COMPLETION, METRICS, DISPATCH_JSON, INLINE_PUSH):
             # Count the frame versions during the existing untimed replay.
             changes = {
                 "'compress_encrypted' => true,": """'compress_encrypted' => true,
@@ -145,7 +156,7 @@ def prepare(source, target, version, sources):
     $frame_bytes += strlen($bytes);""",
                 "'compressed_sample', 'enqueue'": "'compressed_sample', 'frames', 'frame_bytes', 'enqueue'",
             }
-            if sources in (DISPATCH, ATTRIBUTES, COMPLETION, METRICS, DISPATCH_JSON):
+            if sources in (DISPATCH, ATTRIBUTES, COMPLETION, METRICS, DISPATCH_JSON, INLINE_PUSH):
                 changes.update({
                     '$frames = [];': '$frames = $iq4_modes = [];',
                     '$frame_bytes += strlen($bytes);': """$frame_bytes += strlen($bytes);
@@ -155,7 +166,7 @@ def prepare(source, target, version, sources):
     }""",
                     "'frames', 'frame_bytes'": "'frames', 'frame_bytes', 'iq4_modes'",
                 })
-            if sources in (ATTRIBUTES, COMPLETION, METRICS, DISPATCH_JSON):
+            if sources in (ATTRIBUTES, COMPLETION, METRICS, DISPATCH_JSON, INLINE_PUSH):
                 job = r'class CompressionBenchJob implements \Illuminate\Contracts\Queue\ShouldQueue'
                 changes.update({
                     job: r"""#[\Illuminate\Queue\Attributes\Tries(4)]
@@ -186,7 +197,7 @@ def prepare(source, target, version, sources):
             }
             $index++;""",
                 })
-            if sources in (COMPLETION, METRICS, DISPATCH_JSON):
+            if sources in (COMPLETION, METRICS, DISPATCH_JSON, INLINE_PUSH):
                 # A job can carry a tag while Horizon monitors nothing. Distinguish
                 # these jobs from the tagless case, even when both indexes are empty.
                 changes.update({
@@ -217,7 +228,7 @@ if ($members !== $expectedMembers) {
 }""",
                     "'attributes', 'enqueue'": "'attributes', 'tagged', 'monitored_jobs', 'enqueue'",
                 })
-            if sources in (METRICS, DISPATCH_JSON):
+            if sources in (METRICS, DISPATCH_JSON, INLINE_PUSH):
                 # Both IQ4 and default writers use the same driver snapshot.
                 # Check actual script calls so a listener fallback cannot look like a win.
                 changes.update({
@@ -244,11 +255,44 @@ $members = app""",
     return [(int) ($calls['evalsha'] ?? 0), (int) ($calls['eval'] ?? 0)];
 };
 """
-                if sources is DISPATCH_JSON:
+                if sources in (DISPATCH_JSON, INLINE_PUSH):
                     changes["'drain_eval', 'enqueue'"] = "'drain_eval', 'enqueue_evalsha', 'enqueue_eval', 'enqueue'"
                     phases = [('enqueue', 'push'), ('drain', 'drainJobs')]
                 else:
                     phases = [('drain', 'drainJobs')]
+                if sources is INLINE_PUSH:
+                    changes.update({
+                        "config(['id-queue.inline_metrics'": """config(['id-queue.inline_push' => getenv('BENCH_INLINE_PUSH') === '1']);
+    config(['id-queue.inline_metrics'""",
+                        '$inline_metrics = app': """$inline_push = config('id-queue.inline_push');
+$inline_metrics = app""",
+                        "'enqueue_eval', 'enqueue'": "'enqueue_eval', 'inline_push', 'enqueue'",
+                        # Preserve only the proof created by this process, never
+                        # another trial's key. Keep its absolute expiry unchanged.
+                        '$flush = function () use ($client, $tags, $monitored) {': r"""$flush = function (bool $warm = false) use ($client, $tags, $monitored) {
+    $preserve = $warm && config('id-queue.inline_push');
+    if ($preserve) {
+        $keys = $client->keys('bench:horizon:idq:inline:*');
+        if (count($keys) !== 1 || ! preg_match('/^bench:horizon:idq:inline:[0-9a-f]{32}$/D', $keys[0])) {
+            throw new RuntimeException('Expected one inline push proof after warm-up');
+        }
+        $proof = $keys[0];
+        $dump = $client->rawCommand('DUMP', $proof);
+        $deadline = $client->rawCommand('PEXPIRETIME', $proof);
+        if (! is_string($dump) || ! is_int($deadline) || $client->pttl($proof) <= 0) {
+            throw new RuntimeException('Missing or expired inline push proof');
+        }
+    }""",
+                        '    if ($monitored) {': """    if ($preserve) {
+        if (! $client->rawCommand('RESTORE', $proof, $deadline, $dump, 'ABSTTL')
+            || $client->rawCommand('PEXPIRETIME', $proof) !== $deadline) {
+            throw new RuntimeException('Failed to retain the original inline push proof and expiry');
+        }
+    }
+    if ($monitored) {""",
+                        '$flush();\n$push(5);': '$flush(true);\n$push(5);',
+                        '$flush();\ngc_collect_cycles();': '$flush(true);\ngc_collect_cycles();',
+                    })
                 for phase, action in phases:
                     call = f'${phase} = measure($meter, fn () => ${action}($n));'
                     changes[call] = counter + f"""[$beforeSha, $beforeEval] = $scriptCounts();
@@ -305,7 +349,8 @@ def check_frames(row, dispatch_cost=False, attributes=False):
 def is_tagged(args, kind, size, count, monitored):
     case = kind, size, count, monitored
     return not (args.completion_tagless_retest or case == TAGLESS_CASE
-                or (args.dispatch_json and case in LARGE_TAGLESS_CASES))
+                or (args.dispatch_json and case in LARGE_TAGLESS_CASES)
+                or (args.inline_push and case == PUSH_TAGLESS_CASE))
 
 
 def check_completion(args, row):
@@ -334,8 +379,21 @@ def check_completion(args, row):
         if actual != expected:
             raise ValueError(f"Unexpected {row['version']} (EVALSHA, EVAL) calls: {actual}, expected {expected}")
         if args.dispatch_json:
-            # Pending dashboard record and queue insertion, with warm scripts.
-            expected = (0, 2 * n) if baseline and row['transport'] == 'predis' else (2 * n, 0)
+            # Check the observed request count as well as the setting, so a
+            # fallback to separate queue and dashboard writes fails the run.
+            combined = args.inline_push and row['version'] in ('current', 'current-both')
+            if args.inline_push and row['inline_push'] is not combined:
+                raise ValueError(f"Unexpected {row['version']} inline push setting")
+            if args.inline_push:
+                proofs = [{k for k in sample[1] if k.startswith('bench:horizon:idq:inline:')}
+                          for sample in row['memory']]
+                if (len(proofs[0]) != int(combined) or not proofs[0] == proofs[1] == proofs[2]
+                        or any(not re.fullmatch(r'bench:horizon:idq:inline:[0-9a-f]{32}', k) for k in proofs[0])
+                        or any(sample[1][k] <= 0 for sample in row['memory'] for k in proofs[0])
+                        or set(row['memory'][0][1]) - proofs[0] != ({'bench:horizon:monitoring'} if monitored else set())):
+                    raise ValueError(f"Unexpected {row['version']} inline push proof")
+            count = n if combined else 2 * n
+            expected = (0, count) if baseline and row['transport'] == 'predis' else (count, 0)
             actual = row['enqueue_evalsha'], row['enqueue_eval']
             if actual != expected:
                 raise ValueError(f"Unexpected {row['version']} enqueue calls: {actual}, expected {expected}")
@@ -374,6 +432,8 @@ def run(args):
                 env['BENCH_JOB_TAGGED'] = str(int(is_tagged(args, kind, size, count, monitored)))
             if args.metrics:
                 env['BENCH_INLINE'] = str(int(not args.dispatch_json and version in ('current', 'current-both')))
+            if args.inline_push:
+                env['BENCH_INLINE_PUSH'] = str(int(version in ('current', 'current-both')))
             if args.metadata or args.dispatch_cost:
                 both = version in ('both', 'previous-both', 'current-both')
                 env.update(BENCH_COMPACT=str(int(both or version == 'compact')),
@@ -441,7 +501,8 @@ def summarize(args):
                     or row['source_sha256'] != expected
                     or row['compressed'] != (0 if row['size'] == 256 else n)
                     or [before[0], queued[0], retained[0]] != ['before', 'queued', 'retained']
-                    or bool(before[2]) != monitored or (attempts == 0) != (version == 'sparse')
+                    or bool(before[2]) != (monitored or (args.inline_push and row['inline_push']))
+                    or (attempts == 0) != (version == 'sparse')
                     or KEY + ':bodies' not in queued[1] or any(k.startswith(KEY) for k in retained[1])
                     or any('record' not in p[1] or sum(p[1].values()) != p[2] for p in (queued, retained))):
                 raise ValueError(f'Unexpected sample {case}')
@@ -474,6 +535,10 @@ def summarize(args):
             if args.dispatch_json:
                 data.update(enqueue_evalsha=row['enqueue_evalsha']/n, enqueue_eval=row['enqueue_eval']/n,
                             enqueue_redis_us=enqueue['redis']['cpu_us']/n)
+            if args.inline_push:
+                data.update(inline_push=int(row['inline_push']),
+                            proof_B=sum(v for k, v in before[1].items() if k.startswith('bench:horizon:idq:inline:'))
+                            if row['inline_push'] else 0)
             if args.delivery or args.notifications or args.metadata or args.dispatch_cost:
                 data.update({k: metrics[k] for k in ('enqueue_B', 'drain_B', 'read_B', 'read_php_us', 'read_extra_B')})
             data.update(queued_B=queued[2]/n, attempts_B=attempts/n, retained_B=retained[2]/n,
@@ -521,7 +586,10 @@ if __name__ == '__main__':
     mode.add_argument('--metrics-tagged-retest', action='store_true', help='Repeat inline metrics on tagged encrypted Predis jobs')
     mode.add_argument('--metrics-small-retest', action='store_true', help='Repeat the tagged encrypted 256 B Predis case')
     mode.add_argument('--dispatch-json', action='store_true', help='Compare dispatch encoding with v0.3.0 and d1b16b9')
+    mode.add_argument('--inline-push', action='store_true', help='Compare combined enqueue with v0.3.0 and 4eb23af')
     args = parser.parse_args()
+    if args.inline_push:
+        args.dispatch_json = True
     if args.dispatch_json:
         args.metrics = True
     if args.metrics_retest or args.metrics_tagged_retest or args.metrics_small_retest:
@@ -542,7 +610,7 @@ if __name__ == '__main__':
     if args.tag_retest:
         args.history = True
         HISTORY_CASES = [('catalog', 4096, 375, True)]
-    args.sources = (DISPATCH_JSON if args.dispatch_json else METRICS if args.metrics
+    args.sources = (INLINE_PUSH if args.inline_push else DISPATCH_JSON if args.dispatch_json else METRICS if args.metrics
                     else COMPLETION if args.completion else ATTRIBUTES if args.attributes
                     else DISPATCH if args.dispatch_cost
                     else METADATA if args.metadata else NOTIFICATIONS if args.notifications else DELIVERY if args.delivery

@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use IdQueue\DashboardRepository;
 use IdQueue\ServiceProvider;
 use IdQueue\Store;
 use Illuminate\Redis\RedisManager;
@@ -55,7 +56,7 @@ foreach (['default', 'horizon'] as $name) {
 }
 check(config('database.redis.client') === $client && config('database.redis.options.prefix') === "$prefix:queue:" &&
     config('database.redis.horizon.options.prefix') === "$prefix:horizon:", 'Unexpected Redis config');
-config(['id-queue.dashboard' => true]);
+config(['id-queue.dashboard' => true, 'id-queue.inline_push' => true]);
 $app->register(\IdQueue\ServiceProvider::class);
 $admin = new Redis;
 $admin->connect('127.0.0.1', 16845, 2);
@@ -81,6 +82,77 @@ function rejectUnderPressure(Redis $admin, callable $action): void
     }
     throw new LogicException('Write appeared successful despite Redis being over capacity');
 }
+
+// Reject the first proof write and then a push with the proof already in Redis.
+// Delete rather than fire these test reservations to keep handler counts independent.
+config(['queue.connections.inline' => ['driver' => 'horizon-id', 'connection' => 'default', 'queue' => 'inline']]);
+$inline = app('queue')->connection('inline');
+$key = $inline->getQueue(null);
+$drain = static function (string $id) use ($inline, $redis, $dashboard, $key): void {
+    $member = $redis->lindex($key, 0);
+    check($redis->llen($key) === 1 && $redis->hlen("$key:bodies") === 1 && $redis->llen("$key:notify") === 1
+        && $dashboard->hget($id, 'status') === 'pending'
+        && $dashboard->hget($id, 'payload') === $redis->hget("$key:bodies", $member), 'Missing or duplicate publication');
+    $job = $inline->pop();
+    check($job->getJobId() === $id && $job->attempts() === 1, 'Unexpected reservation after fallback');
+    $job->delete();
+    check($job->acknowledged && ! $inline->size() && ! $dashboard->zcard('pending_jobs'), 'Inline job did not drain');
+};
+foreach (['cold', 'warm'] as $phase) {
+    $recent = $dashboard->zcard('recent_jobs');
+    rejectUnderPressure($admin, fn () => $inline->push(new PressureProbe));
+    check(! $inline->size() && ! $redis->hlen("$key:bodies") && ! $redis->hlen("$key:attempts")
+        && ! $redis->llen("$key:notify") && ! $dashboard->zcard('pending_jobs')
+        && $dashboard->zcard('recent_jobs') === $recent, "Rejected $phase push left a partial write");
+    if ($phase === 'cold') {
+        // Use a fresh client rather than waiting out the failed proof's backoff.
+        app('redis')->purge('horizon');
+        $dashboard = app('redis')->connection('horizon');
+    }
+    $drain($inline->push(new PressureProbe));
+    check(count($admin->keys("$prefix:horizon:idq:inline:*")) === 1, 'Expected one live marker after recovery');
+}
+echo "PASS $client inline push under cold and warm memory pressure\n";
+
+// Both writes are legal separately. Exercise a denied proof SET and then
+// selectors that reject the combined EVAL key list before the script runs.
+$jobs = app(JobRepository::class);
+$writes = '+eval +evalsha +hexists +hset +hsetnx +zadd +expireat +llen +rpush +exists';
+foreach ([
+    'proof' => ["~$prefix:*", ...explode(' ', $writes)],
+    'combined' => ["($writes +set ~$prefix:horizon:*)", "($writes ~$prefix:queue:*)"],
+] as $case => $rules) {
+    $user = 'inline-'.bin2hex(random_bytes(8));
+    $password = bin2hex(random_bytes(32));
+    check((bool) $admin->rawCommand('ACL', 'SETUSER', $user, 'reset', 'on', '>'.$password,
+        '+ping', '+select', ...$rules), 'Cannot create temporary inline user');
+    try {
+        $server = ['host' => '127.0.0.1', 'port' => 16845, 'username' => $user, 'password' => $password];
+        $manager = new RedisManager($app, $client, [
+            'default' => ['prefix' => "$prefix:queue:"] + $server,
+            'horizon' => ['prefix' => "$prefix:horizon:"] + $server,
+        ]);
+        $app->instance(JobRepository::class, new DashboardRepository($manager));
+        $restricted = new \IdQueue\IdQueue($manager, 'inline', 'default');
+        $restricted->setContainer($app);
+        $restricted->setConnectionName('inline')->setConfig($inline->getConfig());
+        $restricted->enableInlinePush();
+        $denials = static function () use ($admin): int {
+            preg_match('/^errorstat_NOPERM:count=(\d+)/m', $admin->rawCommand('INFO', 'errorstats'), $matches);
+
+            return (int) ($matches[1] ?? 0);
+        };
+        $before = $denials();
+        $id = $restricted->push(new PressureProbe);
+        check($denials() > $before, "Expected a rejected $case request");
+    } finally {
+        $app->instance(JobRepository::class, $jobs);
+        $admin->rawCommand('ACL', 'DELUSER', $user);
+    }
+    $drain($id);
+}
+config(['id-queue.inline_push' => false]);
+echo "PASS $client inline push permissions and one-time fallback\n";
 
 $base = 'idq:{pressure}';
 $store = new Store($redis, $base, true);
