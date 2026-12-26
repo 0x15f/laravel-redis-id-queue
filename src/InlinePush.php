@@ -7,6 +7,7 @@ namespace IdQueue;
 use Illuminate\Container\Container;
 use Illuminate\Events\Dispatcher;
 use Illuminate\Redis\Connections\Connection;
+use Laravel\Horizon\JobPayload;
 use Laravel\Horizon\Events\JobPending;
 use Laravel\Horizon\Listeners\StoreJob;
 use Predis\Client;
@@ -25,11 +26,12 @@ final class InlinePush
     /** @var WeakMap<object, array{string, ?string, float}>|null */
     private static ?WeakMap $proofs = null;
 
-    /** @var WeakMap<object, int>|null Skip the extra key for busy monitoring sets. */
-    private static ?WeakMap $cooldown = null;
+    /** @var WeakMap<object, int>|null -1 requests membership checks, positive values back off after denial. */
+    private static ?WeakMap $probes = null;
 
-    public ?string $emptyMonitoringKey = null;
-    private bool $checkTags;
+    public ?string $monitoringKey = null;
+    private array $tags;
+    private ?int $matches = null;
     private Connection $dashboard;
     private string $script;
     private array $keys;
@@ -65,11 +67,11 @@ final class InlinePush
         return $supported;
     }
 
-    public static function capture(DashboardPayload $payload, callable $dispatch, bool $checkTags = false): ?self
+    public static function capture(DashboardPayload $payload, callable $dispatch, array $tags = []): ?self
     {
         self::$pending ??= new WeakMap;
         $plan = self::$pending[$payload] = new self;
-        $plan->checkTags = $checkTags;
+        $plan->tags = $tags;
         try {
             $dispatch();
         } finally {
@@ -187,9 +189,9 @@ final class InlinePush
             return null;
         }
         $keys = [$prefix.$this->keys[0], $prefix.$this->keys[1], $prefix.$this->keys[2], $proof];
-        if ($this->checkTags) {
-            if ((self::$cooldown[$history] ?? 0) > 0) {
-                self::$cooldown[$history]--;
+        if ($this->tags) {
+            if ((self::$probes[$history] ?? 0) > 0) {
+                self::$probes[$history]--;
             } else {
                 $keys[] = $prefix.'monitoring';
             }
@@ -198,10 +200,50 @@ final class InlinePush
         return $keys;
     }
 
-    public function checkedOn(Connection $connection): bool
+    /** Null asks Horizon to read again. An empty array is a confirmed miss. */
+    public function monitored(Connection $connection, JobPayload $payload): ?array
     {
-        return $connection === $this->dashboard && $this->emptyMonitoringKey !== null
-            && PendingFrame::key($connection, 'monitoring') === $this->emptyMonitoringKey;
+        if ($connection !== $this->dashboard || $this->monitoringKey === null
+            || PendingFrame::key($connection, 'monitoring') !== $this->monitoringKey) {
+            return null;
+        }
+        if ($this->matches === null) {
+            return [];
+        }
+        if ($payload->tags() !== $this->tags) {
+            return null;
+        }
+        $matches = [];
+        $bit = 1;
+        foreach ($this->tags as $key => $tag) {
+            if ($this->matches & $bit) {
+                $matches[$key] = $tag;
+            }
+            $bit <<= 1;
+        }
+
+        return $matches;
+    }
+
+    // Bound extra traffic and the integer reply. Avoid mutable references
+    // between insertion and the first synchronous listener.
+    private function canSendTags(): bool
+    {
+        if (count($this->tags) > 16) {
+            return false;
+        }
+        $size = 0;
+        foreach ($this->tags as $key => $tag) {
+            if (\ReflectionReference::fromArrayElement($this->tags, $key)) {
+                return false;
+            }
+            $size += strlen($tag);
+            if ($size > 512) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /** Return -1 only when the ordinary queue insertion still needs to run. */
@@ -219,30 +261,51 @@ final class InlinePush
 if redis.pcall('exists', KEYS[9]) ~= 1 then return -1 end
 pending({unpack(KEYS, 6, 8)}, ARGV)
 local added = push({unpack(KEYS, 1, 5)}, {ARGV[11], ARGV[6], ARGV[12], ARGV[14] or '', ARGV[13]})
--- Only a successful insert and an explicit zero can satisfy the tag listener.
-if added == 1 and KEYS[10] and redis.pcall('scard', KEYS[10]) == 0 then return 2 end
-return added
+if added ~= 1 or not KEYS[10] then return added end
+-- 1 leaves the read to Horizon after a denied command. 2 means empty,
+-- 3 requests tags on the next push, 4 + mask identifies exact matches.
+local count = redis.pcall('scard', KEYS[10])
+if type(count) ~= 'number' then return 1 end
+if count == 0 then return 2 end
+if not ARGV[15] then return 3 end
+local result, weight = 4, 1
+for i = 15, #ARGV do
+    local hit = redis.pcall('sismember', KEYS[10], ARGV[i])
+    if type(hit) ~= 'number' then return 1 end
+    result = result + hit * weight
+    weight = weight * 2
+end
+return result
 LUA;
                 $args = [...$this->args, $id, $initial, $flags];
-                // Omit only for immediate jobs. A zero score still belongs
-                // in the delayed set and must fire the migration event.
-                if ($availableAt !== null) {
+                // Keep the delay slot even on immediate pushes when sending tags.
+                $client = $this->dashboard->client();
+                if (isset($extra[4]) && (self::$probes[$client] ?? 0) === -1 && $this->canSendTags()) {
+                    $args[] = (string) $availableAt;
+                    array_push($args, ...array_values($this->tags));
+                } elseif ($availableAt !== null) {
                     $args[] = (string) $availableAt;
                 }
                 $result = PendingFrame::push($redis, $combined, $keys, $extra, $args);
                 if ($result === 2) {
-                    $this->emptyMonitoringKey = $extra[4];
+                    unset(self::$probes[$client]);
+                    $this->monitoringKey = $extra[4];
 
                     return 1;
                 }
-                if ($result === 1 && isset($extra[4])) {
-                    self::$cooldown ??= new WeakMap;
-                    self::$cooldown[$this->dashboard->client()] = 16;
+                if ($result >= 1 && isset($extra[4])) {
+                    self::$probes ??= new WeakMap;
+                    self::$probes[$client] = $result === 1 ? 16 : -1;
+                    if ($result >= 4) {
+                        $this->monitoringKey = $extra[4];
+                        $this->matches = $result - 4;
+                    }
+
+                    return 1;
                 }
                 if ($result !== -1) {
                     return $result;
                 }
-                $client = $this->dashboard->client();
                 [$prefix, , $until] = self::$proofs[$client];
                 self::$proofs[$client] = [$prefix, null, $until];
             }
@@ -257,8 +320,8 @@ LUA;
             if (isset($extra[4])) {
                 // Avoid repeatedly splitting publication when a selector
                 // permits the original keys but excludes the monitoring set.
-                self::$cooldown ??= new WeakMap;
-                self::$cooldown[$this->dashboard->client()] = 16;
+                self::$probes ??= new WeakMap;
+                self::$probes[$this->dashboard->client()] = 16;
             }
         }
 

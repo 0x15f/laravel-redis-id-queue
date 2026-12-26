@@ -23,10 +23,10 @@ CASES = [
 ]
 
 
-def plan():
+def plan(cases=CASES):
     for i in range(6):
         for client in ('phpredis', 'predis'):
-            for case in CASES:
+            for case in cases:
                 if i >= 3 and case[3] == 65536:
                     continue
                 for encrypted in (False, True):
@@ -34,23 +34,24 @@ def plan():
                         yield (client, *case, encrypted), i + 1, tuple(SOURCES)[(i + offset) % 3]
 
 
-def prepare(source, target, version):
-    script = encoding.prepare(source, target, version, fingerprints=SOURCES)
+def prepare(source, target, version, *, fingerprints=SOURCES):
+    script = encoding.prepare(source, target, version, fingerprints=fingerprints)
     text = script.read_text()
     edits = {
         '$enqueue = measure': r"""$tagCalls = static function () use ($client): array {
-    preg_match_all('/^cmdstat_(smembers|scard):calls=(\d+),/m', $client->rawCommand('INFO', 'commandstats'), $matches);
+    preg_match_all('/^cmdstat_(smembers|scard|sismember):calls=(\d+),/m', $client->rawCommand('INFO', 'commandstats'), $matches);
     $counts = array_combine($matches[1], $matches[2]);
 
-    return [(int) ($counts['smembers'] ?? 0), (int) ($counts['scard'] ?? 0)];
+    return [(int) ($counts['smembers'] ?? 0), (int) ($counts['scard'] ?? 0), (int) ($counts['sismember'] ?? 0)];
 };
-[$membersBefore, $cardBefore] = $tagCalls();
+[$membersBefore, $cardBefore, $hitsBefore] = $tagCalls();
 $enqueue = measure""",
-        '$enqueue_evalsha =': """[$membersAfter, $cardAfter] = $tagCalls();
+        '$enqueue_evalsha =': """[$membersAfter, $cardAfter, $hitsAfter] = $tagCalls();
 $smembers = $membersAfter - $membersBefore;
 $scard = $cardAfter - $cardBefore;
+$sismember = $hitsAfter - $hitsBefore;
 $enqueue_evalsha =""",
-        "'inline_push', 'enqueue'": "'inline_push', 'smembers', 'scard', 'enqueue'",
+        "'inline_push', 'enqueue'": "'inline_push', 'smembers', 'scard', 'sismember', 'enqueue'",
     }
     for marker, replacement in edits.items():
         if text.count(marker) != 1:

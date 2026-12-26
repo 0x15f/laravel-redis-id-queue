@@ -114,12 +114,13 @@ $lazy = method_exists($queue, 'usesLazyDispatch') && $queue->usesLazyDispatch();
     return script
 
 
-def validate(row, expected, *, fingerprints=SOURCES, previous_delayed=False, packed_metadata=False):
+def validate(row, expected, *, fingerprints=SOURCES, previous_delayed=False, packed_metadata=False,
+             extra_scripts=0):
     case, repeat, version = expected
     client, delayed, tags, kind, size, encrypted = case
     baseline, tuned = version == 'v0.3.0', version == 'tuned'
     combined = not baseline and (not delayed or version != 'previous' or previous_delayed)
-    calls = N if combined else 2 * N
+    calls = (N if combined else 2 * N) + extra_scripts
     scripts = (0, calls) if baseline and client == 'predis' else (calls, 0)
     if (tuple(row[k] for k in FIELDS) != case or row['version'] != version or row['repeat'] != repeat
             or row['source_sha256'] != fingerprints[version] or row['codec'] != 'zstd'
@@ -154,7 +155,7 @@ def run(args, *, suite=None):
                 case, repeat, version = expected
                 client, delayed, tags, kind, size, encrypted = case
                 tuned = str(int(version == 'tuned'))
-                env.update(REDIS_CLIENT=client, BENCH_ENCRYPTED=str(int(encrypted)),
+                env.update(REDIS_CLIENT=client, BENCH_ENCRYPTED=str(int(encrypted)), BENCH_TAG_MODE=tags,
                            BENCH_JOB_TAGGED=str(int(tags != 'tagless')), BENCH_TAGS=str(int(tags == 'monitored')),
                            BENCH_DELAY=str(int(delayed)), BENCH_INLINE_PUSH=str(int(version != 'v0.3.0')),
                            BENCH_TUNED=tuned, BENCH_INLINE=tuned, BENCH_COMPACT=tuned, BENCH_PACKED=tuned, BENCH_TRIM=tuned)

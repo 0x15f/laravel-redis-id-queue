@@ -1,5 +1,7 @@
 # Horizon tag lookups during enqueue
 
+This report describes `f29af42`. See [populated monitoring sets](PushMembership.md) for the current behavior, limits and measurements.
+
 If jobs carry tags and Horizon monitors none of them because the monitoring set is empty, the producer can save one round trip per push. Across 16 such workloads, median enqueue throughput rose **35.11%** over `fca09af` and Redis CPU during enqueue fell **41.09%**. Dispatch and drain together ran **10.34%** faster. Redis transferred about **21 fewer bytes per job**. Most of the benefit came from avoiding a request.
 
 This is part of [inline push](InlinePush.md), off by default. It requires compact Horizon history and a stable, shared standalone Redis database. Enable `ID_QUEUE_INLINE_PUSH=true` at application boot, refresh cached configuration and restart producers. Existing inline push users get this change on upgrade. No job edits, new keys, payload changes or reader upgrades are required for the tag check. Redis Cluster continues to publish with separate writes.
@@ -92,7 +94,7 @@ for version in previous current; do
 done
 ```
 
-For fresh measurements use matching Git history and set `stock` to the [locked Testbench checkout](../TESTING.md#prepare-the-test-app). **Use dedicated disposable loopback Redis servers only.** The main benchmark clears database 0 and the script cache on port 16386. Point `jobs_socket` at that server’s private Unix socket. The connection test writes to port 16382. Keep other clients off both instances.
+For fresh measurements run from a checkout at `f29af42` and set `stock` to the [locked Testbench checkout](../TESTING.md#prepare-the-test-app). **Use dedicated disposable loopback Redis servers only.** The main benchmark clears database 0 and the script cache on port 16386. Point `jobs_socket` at that server’s private Unix socket. The connection test writes to port 16382. Keep other clients off both instances.
 
 ```bash
 set -eu

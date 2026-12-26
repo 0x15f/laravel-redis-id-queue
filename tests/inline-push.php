@@ -5,6 +5,7 @@ declare(strict_types=1);
 use IdQueue\Codec;
 use IdQueue\Metadata;
 use Illuminate\Contracts\Queue\ShouldBeEncrypted;
+use Illuminate\Queue\Queue;
 use Illuminate\Support\Carbon;
 use Laravel\Horizon\Contracts\MetricsRepository;
 use Laravel\Horizon\Contracts\TagRepository;
@@ -27,11 +28,12 @@ function check(bool $ok, string $why): void
 function scripts(Redis $meter, bool $withTags = false): array
 {
     $info = $meter->rawCommand('INFO', 'commandstats');
-    preg_match_all('/^cmdstat_(evalsha|eval|scard|smembers):calls=(\d+),/m', $info, $matches);
+    preg_match_all('/^cmdstat_(evalsha|eval|scard|smembers|sismember):calls=(\d+),/m', $info, $matches);
     $counts = array_combine($matches[1], $matches[2]);
     $calls = [(int) ($counts['evalsha'] ?? 0), (int) ($counts['eval'] ?? 0)];
 
-    return $withTags ? [...$calls, (int) ($counts['scard'] ?? 0), (int) ($counts['smembers'] ?? 0)] : $calls;
+    return $withTags ? [...$calls, (int) ($counts['scard'] ?? 0), (int) ($counts['smembers'] ?? 0),
+        (int) ($counts['sismember'] ?? 0)] : $calls;
 }
 
 check(getenv('REDIS_PORT') === '16382' && isset($argv[1]), 'Use disposable Redis and pass the Horizon checkout');
@@ -160,21 +162,18 @@ foreach (['eager', 'lazy'] as $name) {
 check(count(PublishProbe::$runs) === 8 && count($pushed) === 8 && $metrics->throughputForJob(SecretPublishProbe::class) === 4,
     'Duplicate or missing events');
 
-// Let the producer's backoff expire after a populated monitoring set.
+// An empty set no longer needs membership checks, even on the first push
+// after another client removes the last tag.
 $tags->stopMonitoring('publish:watch');
 $queue = app('queue')->connection('lazy');
-for ($i = 0; $i < 18; $i++) {
-    $queue->push(new PublishProbe('warm', ['publish:quiet']));
-    $queue->pop()->fire();
-}
-foreach (['untagged', 'immediate', 'delayed'] as $case) {
-    [$sha, $eval, $card, $members] = scripts($meter, true);
+foreach (['immediate', 'untagged', 'delayed'] as $case) {
+    [$sha, $eval, $card, $members, $checks] = scripts($meter, true);
     $id = match ($case) {
         'untagged' => $queue->push(new PublishProbe('plain')),
         'immediate' => $queue->push(new PublishProbe('tagged', ['publish:quiet'])),
         'delayed' => $queue->later(0, new SecretPublishProbe(str_repeat('invoice', 4096), ['publish:late'])),
     };
-    check(scripts($meter, true) === [$sha + 1, $eval, $card + (int) ($case !== 'untagged'), $members],
+    check(scripts($meter, true) === [$sha + 1, $eval, $card + (int) ($case !== 'untagged'), $members, $checks],
         "Unexpected monitoring commands for $case push");
     if ($case === 'delayed') {
         check($lastPushed->payload->id() === $id && ! $tags->jobs('publish:late'), 'Unexpected tag before monitoring');
@@ -239,9 +238,84 @@ try {
 // The last successful probe was empty. The next published job must still
 // reach a tag enabled by a different client before this push.
 $meter->sadd("$prefix:dashboard:monitoring", 'publish:new');
+[$sha, $eval, $card, $members, $checks] = scripts($meter, true);
 $id = $queue->push(new PublishProbe('newly monitored', ['publish:new']));
+check(scripts($meter, true) === [$sha + 1, $eval, $card + 1, $members + 1, $checks],
+    'First populated probe must let Horizon read the set');
 check($tags->jobs('publish:new') === [$id], 'Monitoring activation lost after an empty probe');
 $queue->pop()->fire();
+
+// Discard a positive match if delivery was deferred. A later redispatch
+// must also check the live set instead of keeping any of the original bits.
+$id = $events->defer(static function () use ($queue, $tags) {
+    $id = $queue->push(new PublishProbe('changed while deferred', ['publish:new', 'publish:later']));
+    $tags->stopMonitoring('publish:new');
+    $tags->monitor('publish:later');
+
+    return $id;
+}, [JobPushed::class]);
+check(! in_array($id, $tags->jobs('publish:new'), true) && $tags->jobs('publish:later') === [$id],
+    'Deferred listener applied an earlier positive match');
+$tags->stopMonitoring('publish:later');
+$tags->monitor('publish:new');
+$events->dispatch($lastPushed);
+check(in_array($id, $tags->jobs('publish:new'), true), 'Redispatch missed a new match');
+$queue->pop()->fire();
+
+// Redis must evaluate every position, including duplicate values added by
+// a payload hook. A later JobPushed observer must already see all matches.
+$indexed = [];
+$app['events']->listen(JobPushed::class, static function (JobPushed $event) use ($tags, &$indexed) {
+    foreach ($indexed as $tag => $expected) {
+        check(in_array($event->payload->id(), $tags->jobs($tag), true) === $expected, "Wrong push index for $tag");
+    }
+});
+$tags->monitor('publish:extra');
+Queue::createPayloadUsing(static fn () => ['tags' => ['hook' => 'publish:new']]);
+try {
+    $indexed = ['publish:new' => true, 'publish:miss' => false, 'publish:extra' => true];
+    $labels = ['first' => 'publish:miss', 'second' => 'publish:new', 'last' => 'publish:extra'];
+    [$sha, $eval, $card, $members, $checks] = scripts($meter, true);
+    $id = $queue->later(0, new SecretPublishProbe('partial', $labels));
+    check(scripts($meter, true) === [$sha + 1, $eval, $card + 1, $members, $checks + 4],
+        'Warmed delayed push did not check each tag inside the script');
+    check($lastPushed->payload->tags() === ['hook' => 'publish:new'] + $labels, 'Changed duplicate or keyed tags');
+    $queue->pop()->fire();
+} finally {
+    Queue::createPayloadUsing(null);
+}
+
+// Keep the set populated while changing which tags match. Check the
+// highest supported position and the ordinary lookup beyond the limit.
+$tags->stopMonitoring('publish:extra');
+$labels = array_map(static fn ($i) => "publish:item-$i", range(1, 15));
+$labels[] = 'publish:extra';
+foreach (['miss', 'last', 'too many', 'too long', 'too many bytes'] as $case) {
+    if ($case === 'last') {
+        $meter->sadd("$prefix:dashboard:monitoring", 'publish:extra');
+    }
+    $indexed = ['publish:extra' => $case !== 'miss', 'publish:item-1' => false];
+    $input = match ($case) {
+        'too many' => [...$labels, 'publish:tail'],
+        'too long' => [str_repeat('x', 257), 'publish:extra'],
+        'too many bytes' => [str_repeat('x', 256), str_repeat('y', 256), 'publish:extra'],
+        default => $labels,
+    };
+    [$sha, $eval, $card, $members, $checks] = scripts($meter, true);
+    $id = $queue->push(new PublishProbe($case, $input));
+    if ($case === 'miss' || $case === 'last') {
+        check(scripts($meter, true) === [$sha + 1, $eval, $card + 1, $members, $checks + 16],
+            "Expected sixteen inline checks for $case");
+    } else {
+        [$nextSha, $nextEval, , $nextMembers, $nextChecks] = scripts($meter, true);
+        check([$nextSha, $nextEval, $nextMembers, $nextChecks] === [$sha + 1, $eval, $members + 1, $checks],
+            "Expected the ordinary tag lookup for $case");
+    }
+    $queue->pop()->fire();
+    check(is_numeric($dashboard->zscore('monitored_jobs', $id)) === ($case !== 'miss'), "Wrong completion for $case");
+}
+$indexed = [];
+$tags->stopMonitoring('publish:extra');
 $tags->stopMonitoring('publish:new');
 $tags->monitor('publish:watch');
 

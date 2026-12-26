@@ -31,7 +31,7 @@ Encrypted compression adds CPU work on dispatch, reservation and dashboard reads
 
 **Large jobs on PHP 8.4+** can [defer Laravel dispatch JSON](docs/LazyDispatch.md) and [defer Horizon event JSON](docs/Worker.md) independently. Both settings help when listeners only need metadata. Leave them off if listeners routinely read the full JSON or cast event or payload objects to arrays. The Redis data format stays the same.
 
-**Horizon tags** can add a Redis round trip even when the monitoring set is empty. With compact history on Horizon 5.52.0, the driver checks monitoring inside the [completion script](docs/Completion.md). With inline push enabled, a producer can also [check for an empty monitoring set during enqueue](docs/PushTags.md). Completion checks Redis again, so monitoring changes can take effect while the job runs.
+**Horizon tags** can add a Redis round trip even when none match the job. On Horizon 5.52.0 with compact history and inline push enabled, producers can [check tags during enqueue](docs/PushMembership.md). This works with an empty watch list and with up to 16 short job tags when monitoring is active. Matching jobs still update Horizon’s tag indexes. The [completion script](docs/Completion.md) checks Redis again, so monitoring changes can take effect while a job runs.
 
 **Short jobs** can save a Redis round trip by [writing metrics with completion](docs/InlineMetrics.md), including jobs without tags. This samples the job timer before the dashboard write. Leave it off if your alerts or worker scaling depend on the existing runtime measurements.
 

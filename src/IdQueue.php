@@ -375,7 +375,7 @@ final class IdQueue extends RedisQueue
                     && InlinePush::eligible($this->container)) {
                     $inline = InlinePush::capture($pending, fn () => $this->event($name, $event),
                         $this->inlineTags && ! empty($value['tags']) && is_array($value['tags'])
-                            && HorizonTags::canCheckInRedis($value['tags']));
+                            && HorizonTags::canCheckInRedis($value['tags']) ? $value['tags'] : []);
                 } else {
                     $this->event($name, $event);
                 }
@@ -395,7 +395,7 @@ final class IdQueue extends RedisQueue
             }
             $event = new JobPushed('{}');
             $event->payload = $prepared;
-            if ($inline?->emptyMonitoringKey !== null) {
+            if ($inline?->monitoringKey !== null) {
                 InlinePushTags::dispatch($this->container['events'], $event, $inline, fn () => $this->event($name, $event));
             } else {
                 $this->event($name, $event);

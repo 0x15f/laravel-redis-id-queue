@@ -42,7 +42,11 @@ final class InlinePushTags extends StoreMonitoredTags
             // A custom wrapper can change monitoring before calling the listener.
             if ($this->tags instanceof HorizonTags
                 && (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 2)[1]['class'] ?? null) === Dispatcher::class
-                && $push->checkedOn($this->tags->redis->connection('horizon'))) {
+                && ($matches = $push->monitored($this->tags->redis->connection('horizon'), $event->payload)) !== null) {
+                if ($matches) {
+                    $this->tags->add($event->payload->id(), $matches);
+                }
+
                 return;
             }
         }

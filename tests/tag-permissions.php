@@ -240,7 +240,7 @@ try {
 }
 echo "PASS $client migration with ZREM only\n";
 
-// The enqueue script can see a denied SCARD after inserting the job, or
+// The enqueue script can see a denied tag read after inserting the job, or
 // Redis can reject its extended key list before the first write.
 final class TaggedAclJob
 {
@@ -252,14 +252,16 @@ final class TaggedAclJob
 
 config(['id-queue.mode' => 'off', 'id-queue.inline_push' => true, 'horizon.use' => 'default']);
 $app->register(\IdQueue\ServiceProvider::class);
-foreach (['no-scard', 'split-keys'] as $case) {
+foreach (['no-scard', 'split-keys', 'no-sismember'] as $case) {
     $user = 'push-'.bin2hex(random_bytes(8));
     $prefix = $user.':';
     $password = bin2hex(random_bytes(32));
-    $rules = $case === 'no-scard'
-        ? ["~{$prefix}*", '+smembers']
-        : ["~{$prefix}idq:*", "~{$prefix}*_jobs", "~{$prefix}????????-????-????-????-????????????",
-            "~{$prefix}watched", "(+smembers ~{$prefix}monitoring)"];
+    $rules = match ($case) {
+        'no-scard' => ["~{$prefix}*", '+smembers'],
+        'no-sismember' => ["~{$prefix}*", '+smembers', '+scard', '+sismember'],
+        'split-keys' => ["~{$prefix}idq:*", "~{$prefix}*_jobs", "~{$prefix}????????-????-????-????-????????????",
+            "~{$prefix}watched", "(+smembers ~{$prefix}monitoring)"],
+    };
     if (! $admin->rawCommand('ACL', 'SETUSER', $user, 'reset', 'on', '>'.$password,
         '+ping', '+select', '+client', '+eval', '+evalsha', '+set', '+exists', '+hexists', '+hset',
         '+hsetnx', '+llen', '+rpush', '+zadd', '+expireat', ...$rules)) {
@@ -287,6 +289,48 @@ foreach (['no-scard', 'split-keys'] as $case) {
             || $admin->hget($key.':bodies', $member) !== $admin->hget($prefix.$id, 'payload')
             || $admin->zrange($prefix.'watched', 0, -1) !== [$id] || $admin->exists($prefix.'ignored')) {
             throw new RuntimeException("Missing or duplicate inline push or tag on $case");
+        }
+        if ($case === 'no-sismember') {
+            // The first push warmed both the producer and the repository.
+            // A one-member set keeps the ordinary fallback on SMEMBERS.
+            $counts = static function () use ($admin): array {
+                preg_match_all('/^cmdstat_(scard|sismember|smembers|zadd):calls=(\d+),/m',
+                    $admin->rawCommand('INFO', 'commandstats'), $matches);
+
+                return array_combine($matches[1], array_map('intval', $matches[2]))
+                    + ['scard' => 0, 'sismember' => 0, 'smembers' => 0, 'zadd' => 0];
+            };
+            if (! $admin->rawCommand('ACL', 'SETUSER', $user, '-sismember')) {
+                throw new RuntimeException($admin->getLastError());
+            }
+            for ($i = 0; $i <= 18; $i++) {
+                $before = $counts();
+                $id = $queue->push(new TaggedAclJob);
+                $after = $counts();
+                if ($i === 0) {
+                    $log = $admin->rawCommand('ACL', 'LOG', 1)[0] ?? [];
+                    if (! in_array($user, $log, true) || ! in_array('lua', $log, true)
+                        || ! in_array('sismember', $log, true)) {
+                        throw new RuntimeException('No SISMEMBER denial inside the enqueue script');
+                    }
+                    if (! $admin->rawCommand('ACL', 'SETUSER', $user, '+sismember')) {
+                        throw new RuntimeException($admin->getLastError());
+                    }
+                }
+                // After 16 ordinary pushes, probe the set again, then check both tags inline.
+                if ($after['scard'] - $before['scard'] !== (int) ($i === 0 || $i >= 17)
+                    || $after['smembers'] - $before['smembers'] !== (int) ($i < 18)
+                    || $after['sismember'] - $before['sismember'] !== ($i === 18 ? 2 : 0)) {
+                    throw new RuntimeException("Wrong monitoring reads after SISMEMBER denial at push $i");
+                }
+                // Two history indexes and exactly one monitored tag, even on fallback.
+                if ($after['zadd'] - $before['zadd'] !== 3 || ! is_numeric($admin->zscore($prefix.'watched', $id))
+                    || $admin->exists($prefix.'ignored') || $admin->llen($key) !== $i + 2
+                    || $admin->llen($key.':notify') !== $i + 2 || $admin->hlen($key.':bodies') !== $i + 2
+                    || $admin->hget($prefix.$id, 'status') !== 'pending') {
+                    throw new RuntimeException("Missing or duplicate publication after SISMEMBER denial at push $i");
+                }
+            }
         }
     } finally {
         $admin->rawCommand('ACL', 'DELUSER', $user);
